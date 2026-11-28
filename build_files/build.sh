@@ -1028,18 +1028,12 @@ if [[ "${BASE_IMAGE:-}" == *nvidia* ]]; then
 }
 EOF
 
-    # Nix applications on non-NixOS resolve their GLX vendor through libglvnd.
-    # The host driver bundles are bind-mounted at /run/opengl-driver and
-    # /run/opengl-driver-32 by gregos-nix-graphics.service; tell the Nix
-    # Xwayland path to use the NVIDIA vendor. Wayland EGL picks 10_nvidia.json
-    # from those directories through the __EGL_VENDOR_LIBRARY_FILENAMES set by
-    # the bundle build.
-    if ! grep -q '^__GLX_VENDOR_LIBRARY_NAME=' /etc/environment 2>/dev/null; then
-        printf '%s\n' '__GLX_VENDOR_LIBRARY_NAME=nvidia' >> /etc/environment
-    fi
-    cat > /usr/lib/environment.d/20-gregos-nix-nvidia.conf <<'EOF'
-__GLX_VENDOR_LIBRARY_NAME=nvidia
-EOF
+    # Nix applications find the host driver trees at /run/opengl-driver and
+    # /run/opengl-driver-32 through their own RUNPATH. Do not set
+    # __GLX_VENDOR_LIBRARY_NAME or any loader variable system-wide: libglvnd
+    # queries the X server's GLX vendor, and forcing a vendor here would apply
+    # to host applications too. The bundle checks below ensure the NVIDIA
+    # vendor libraries and descriptors are present where Nix looks.
 fi
 
 ### Open-source NVIDIA stack (gregOS-nova)
@@ -1139,9 +1133,9 @@ EOF
         exit 1
     fi
 
-    # The proprietary variants set this to select the NVIDIA GLX vendor. If a
-    # deployment rebased from one of them still has the line in /etc, remove it
-    # so libglvnd keeps using Mesa on this image.
+    # A deployment rebased from a proprietary variant could still carry the
+    # legacy vendor override in /etc; remove it so every process selects the
+    # GLX vendor from the running server.
     sed -i '/^__GLX_VENDOR_LIBRARY_NAME=nvidia$/d' /etc/environment 2>/dev/null || true
     rm -f /usr/lib/environment.d/20-gregos-nix-nvidia.conf
 fi
@@ -1822,14 +1816,19 @@ if [[ ! -x /usr/libexec/gregos/nix-graphics ]]; then
     exit 1
 fi
 
-for graphics_file in \
-    /usr/lib/environment.d/20-gregos-nix-graphics.conf \
-    /etc/profile.d/20-gregos-nix-graphics.sh; do
-    if [[ ! -r "${graphics_file}" ]]; then
-        echo "host graphics environment file is missing: ${graphics_file}" >&2
-        exit 1
-    fi
-done
+# Host applications must keep using the host stack. Nix binaries find
+# /run/opengl-driver through their own RUNPATH, so exporting these paths
+# system-wide would only make KWin/niri/Xwayland load the Nix driver copy (and
+# on NVIDIA, break compositor initialisation).
+if grep -qsE '^(LD_LIBRARY_PATH|LIBGL_DRIVERS_PATH|LIBVA_DRIVERS_PATH|VDPAU_DRIVER_PATH|VK_DRIVER_FILES|VK_ICD_FILENAMES|__EGL_VENDOR_LIBRARY_FILENAMES|__EGL_EXTERNAL_PLATFORM_CONFIG_DIRS|OCL_ICD_VENDORS)=.*/run/opengl-driver' /etc/environment; then
+    echo "the host /etc/environment exports Nix graphics paths" >&2
+    exit 1
+fi
+if compgen -G '/usr/lib/environment.d/*gregos-nix-graphics*' >/dev/null \
+    || compgen -G '/etc/profile.d/*gregos-nix-graphics*' >/dev/null; then
+    echo "a host-wide Nix graphics environment file is still installed" >&2
+    exit 1
+fi
 
 if ! compgen -G "/usr/lib/gregos/nix-graphics/share/vulkan/icd.d/*.json" >/dev/null; then
     echo "the host graphics bundle contains no Vulkan ICD" >&2
@@ -1848,23 +1847,38 @@ if [[ "$(uname -m)" == "x86_64" ]]; then
         echo "the 32-bit host graphics bundle contains no Vulkan ICD" >&2
         exit 1
     fi
-    if ! grep -q '/run/opengl-driver-32/lib' /usr/lib/environment.d/20-gregos-nix-graphics.conf; then
-        echo "the host graphics environment does not expose /run/opengl-driver-32" >&2
-        exit 1
-    fi
-    if ! grep -q '/run/opengl-driver-32/share/vulkan/icd.d/' \
-        /usr/lib/environment.d/20-gregos-nix-graphics.conf; then
-        echo "the host graphics environment has no 32-bit Vulkan ICDs" >&2
-        exit 1
-    fi
 fi
 
 # A CUDA-capable base must actually contribute the driver API, otherwise the
 # host bundle was built from a Mesa-only stack.
-if [[ "${BASE_IMAGE:-}" == *nvidia* ]] \
-    && ! grep -qx 'lib/libcuda.so.1' /usr/lib/gregos/nix-graphics/libs.list; then
-    echo "NVIDIA base image detected but the host graphics bundle has no libcuda.so.1" >&2
-    exit 1
+if [[ "${BASE_IMAGE:-}" == *nvidia* ]]; then
+    if ! grep -qx 'lib/libcuda.so.1' /usr/lib/gregos/nix-graphics/libs.list; then
+        echo "NVIDIA base image detected but the host graphics bundle has no libcuda.so.1" >&2
+        exit 1
+    fi
+    # The Nix driver tree must contain both vendors. Nix glvnd selects the
+    # NVIDIA vendor through GLX_EXT_libglvnd or __GLX_VENDOR_LIBRARY_NAME, and
+    # EGL/Wayland picks 10_nvidia.json; a missing vendor library would silently
+    # fall back to Mesa/llvmpipe for every Nix application.
+    for nvidia_lib in libGLX_nvidia.so libEGL_nvidia.so; do
+        if ! grep -q "^lib/${nvidia_lib}" /usr/lib/gregos/nix-graphics/libs.list; then
+            echo "NVIDIA base image detected but the host graphics bundle has no ${nvidia_lib}" >&2
+            exit 1
+        fi
+    done
+    if [[ ! -r /usr/lib/gregos/nix-graphics/share/glvnd/egl_vendor.d/10_nvidia.json ]]; then
+        echo "NVIDIA base image detected but the host graphics bundle has no EGL vendor descriptor" >&2
+        exit 1
+    fi
+    if ! grep -q '/run/opengl-driver/lib/' \
+        /usr/lib/gregos/nix-graphics/share/glvnd/egl_vendor.d/10_nvidia.json; then
+        echo "the NVIDIA EGL vendor descriptor does not point into /run/opengl-driver" >&2
+        exit 1
+    fi
+    if ! compgen -G '/usr/lib/gregos/nix-graphics/share/vulkan/icd.d/nvidia_icd*.json' >/dev/null; then
+        echo "NVIDIA base image detected but the host graphics bundle has no NVIDIA Vulkan ICD" >&2
+        exit 1
+    fi
 fi
 
 # The NVIDIA variants must also provide the 32-bit userspace, otherwise 32-bit
@@ -1872,6 +1886,14 @@ fi
 if [[ "${BASE_IMAGE:-}" == *nvidia* ]]; then
     if ! grep -q '^lib/libGLX_nvidia\.so' /usr/lib/gregos/nix-graphics-32/libs.list; then
         echo "NVIDIA base image detected but the 32-bit host graphics bundle has no libGLX_nvidia" >&2
+        exit 1
+    fi
+    if ! grep -q '^lib/libEGL_nvidia\.so' /usr/lib/gregos/nix-graphics-32/libs.list; then
+        echo "NVIDIA base image detected but the 32-bit host graphics bundle has no libEGL_nvidia" >&2
+        exit 1
+    fi
+    if [[ ! -r /usr/lib/gregos/nix-graphics-32/share/glvnd/egl_vendor.d/10_nvidia.json ]]; then
+        echo "NVIDIA base image detected but the 32-bit bundle has no EGL vendor descriptor" >&2
         exit 1
     fi
     if ! compgen -G "/usr/lib/gregos/nix-graphics-32/share/vulkan/icd.d/nvidia_icd*.json" >/dev/null; then

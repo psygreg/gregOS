@@ -36,6 +36,28 @@ case "${runtime64}:${runtime32}" in
         ;;
 esac
 
+# Older gregOS images exported the Nix driver paths system-wide. That made host
+# applications load the bundle copy first (and broke NVIDIA compositors on
+# other systems); remove those exports when a deployment keeps them across an
+# image update. Nix clients find the runtime trees through their baked RUNPATH
+# and libglvnd/vulkan-loader search paths, so no environment is needed.
+cleanup_legacy_environment() {
+    local env_file=/etc/environment
+    if [[ -f "${env_file}" ]]; then
+        sed -i -E '/^(LD_LIBRARY_PATH|LIBGL_DRIVERS_PATH|LIBVA_DRIVERS_PATH|VDPAU_DRIVER_PATH|VK_DRIVER_FILES|VK_ICD_FILENAMES|__EGL_VENDOR_LIBRARY_FILENAMES|__EGL_EXTERNAL_PLATFORM_CONFIG_DIRS|OCL_ICD_VENDORS)=.*\/run\/opengl-driver/d' \
+            "${env_file}" || true
+        # Older proprietary variants also forced the GLX vendor globally.
+        sed -i -E '/^__GLX_VENDOR_LIBRARY_NAME=nvidia$/d' "${env_file}" || true
+    fi
+    rm -f -- \
+        /etc/profile.d/20-gregos-nix-graphics.sh \
+        /etc/environment.d/20-gregos-nix-graphics.conf \
+        /usr/lib/environment.d/20-gregos-nix-graphics.conf \
+        /usr/lib/environment.d/20-gregos-nix-nvidia.conf 2>/dev/null || true
+}
+
+cleanup_legacy_environment
+
 mount_bundle() {
     local bundle="$1" runtime="$2" rel
 

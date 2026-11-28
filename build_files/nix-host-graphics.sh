@@ -20,6 +20,14 @@
 # chunker's corrupted-symlink bug and the most common host/nix ABI mixing
 # problem.
 #
+# The bundles are only exposed at the NixOS runtime paths. Nix binaries already
+# look there through the RUNPATH that nixpkgs' addDriverRunpath bakes into them,
+# and Nix's libglvnd/vulkan-loader search those trees for vendor and ICD files.
+# The host environment is deliberately left alone: exporting LD_LIBRARY_PATH or
+# the vendor/ICD variables from /etc/environment made host applications load
+# this tree first, which broke NVIDIA compositors (KWin) on other systems and
+# risks doing the same here after a partial driver update.
+#
 # The image ships Fedora's Nix, which is linked against the image's own glibc;
 # Nix applications from the store bring their own glibc. If a copied host
 # driver needs a newer GLIBC symbol version than the image provides (for
@@ -30,100 +38,25 @@ set -euo pipefail
 
 bundle_root="${NIX_GRAPHICS_BUNDLE_ROOT:-/usr/lib/gregos}"
 runtime_root="${NIX_GRAPHICS_RUNTIME_ROOT:-/run}"
-environment_file="${NIX_GRAPHICS_ENVIRONMENT:-/etc/environment}"
-env_dir="${NIX_GRAPHICS_ENV_DIR:-/usr/lib/environment.d}"
-profile_dir="${NIX_GRAPHICS_PROFILE_DIR:-/etc/profile.d}"
 vulkan_icd_dir="${NIX_GRAPHICS_VULKAN_ICD_DIR:-/usr/share/vulkan/icd.d}"
 
 bits="${1:-}"
-fragment="${2:-}"
 
 if [[ -z "${bits}" ]]; then
-    tmpdir="$(mktemp -d)"
-    trap 'rm -rf "${tmpdir}"' EXIT
-
-    "${0}" 64 "${tmpdir}/64.env"
+    "${0}" 64
     if [[ "$(uname -m)" == "x86_64" ]]; then
-        "${0}" 32 "${tmpdir}/32.env"
-    else
-        : > "${tmpdir}/32.env"
+        "${0}" 32
     fi
-
-    declare -A parts=()
-    for arch in 64 32; do
-        [[ -s "${tmpdir}/${arch}.env" ]] || continue
-        while IFS='=' read -r key value; do
-            [[ -n "${key}" && -n "${value}" ]] || continue
-            if [[ -n "${parts[${key}]:-}" ]]; then
-                parts["${key}"]+=":${value}"
-            else
-                parts["${key}"]="${value}"
-            fi
-        done < "${tmpdir}/${arch}.env"
-    done
-
-    have32=0
-    [[ -s "${tmpdir}/32.env" ]] && have32=1
-
-    runtime64="${runtime_root}/opengl-driver"
-    runtime32="${runtime_root}/opengl-driver-32"
-
-    if ((have32)); then
-        lib_dirs="${runtime64}/lib:${runtime32}/lib"
-        dri_dirs="${runtime64}/lib/dri:${runtime32}/lib/dri"
-    else
-        lib_dirs="${runtime64}/lib"
-        dri_dirs="${runtime64}/lib/dri"
-    fi
-
-    env_vars=(
-        "LD_LIBRARY_PATH=${lib_dirs}"
-        "LIBGL_DRIVERS_PATH=${dri_dirs}"
-        "LIBVA_DRIVERS_PATH=${dri_dirs}"
-    )
-    for key in VDPAU_DRIVER_PATH VK_DRIVER_FILES VK_ICD_FILENAMES \
-        __EGL_VENDOR_LIBRARY_FILENAMES __EGL_EXTERNAL_PLATFORM_CONFIG_DIRS \
-        OCL_ICD_VENDORS; do
-        [[ -n "${parts[${key}]:-}" ]] && env_vars+=("${key}=${parts[${key}]}")
-    done
-
-    env_file="${env_dir}/20-gregos-nix-graphics.conf"
-    profile_file="${profile_dir}/20-gregos-nix-graphics.sh"
-    install -d "${env_dir}" "${profile_dir}"
-
-    {
-        echo "# gregOS: host graphics/compute drivers for Nix applications"
-        printf '%s\n' "${env_vars[@]}"
-    } > "${env_file}"
-
-    {
-        echo "# gregOS: host graphics/compute drivers for Nix applications"
-        printf 'export %s\n' "${env_vars[@]}"
-    } > "${profile_file}"
-    chmod 0644 "${env_file}" "${profile_file}"
-
-    set_environment() {
-        local key="${1%%=*}" value="${1#*=}"
-        if grep -q "^${key}=" "${environment_file}" 2>/dev/null; then
-            sed -i "s|^${key}=.*|${key}=${value}|" "${environment_file}"
-        else
-            printf '%s=%s\n' "${key}" "${value}" >> "${environment_file}"
-        fi
-    }
-
-    for env_var in "${env_vars[@]}"; do
-        set_environment "${env_var}"
-    done
 
     libs64="$(wc -l < "${bundle_root}/nix-graphics/libs.list")"
     libs32=0
-    if ((have32)); then
+    if [[ -s "${bundle_root}/nix-graphics-32/libs.list" ]]; then
         libs32="$(wc -l < "${bundle_root}/nix-graphics-32/libs.list")"
     fi
-    if ((have32)); then
-        echo "Host graphics bundles: ${libs64} 64-bit libraries, ${libs32} 32-bit libraries, Vulkan ICDs for both architectures"
+    if ((libs32)); then
+        echo "Host graphics bundles: ${libs64} 64-bit libraries, ${libs32} 32-bit libraries"
     else
-        echo "Host graphics bundle: ${libs64} 64-bit libraries, Vulkan ICDs"
+        echo "Host graphics bundle: ${libs64} 64-bit libraries"
     fi
     exit 0
 fi
@@ -274,9 +207,10 @@ for lib_dir in "${lib_dirs[@]}"; do
         'libGLX_*.so*' 'libEGL_*.so*' 'libGLESv1_CM_*.so*' 'libGLESv2_*.so*' \
         'libglapi.so*' 'libvulkan_*.so*' 'libva*.so*' 'libvdpau*.so*'
     # Layers whose manifest uses a relative library_path (VkLayer_MESA_device_select)
-    # are resolved through LD_LIBRARY_PATH, so their libraries must be here even
-    # though the manifests themselves stay in /usr/share. Manifests that name an
-    # absolute path keep loading their host copy, exactly as for host apps.
+    # are resolved through the Nix Vulkan loader's RUNPATH, so their libraries
+    # must be here even though the manifests themselves stay in /usr/share.
+    # Manifests that name an absolute path keep loading their host copy, exactly
+    # as for host apps.
     add_glob "${lib_dir}" lib 'libVkLayer_*.so*'
 
     # NVIDIA userspace driver and CUDA/compute runtime interfaces.
@@ -393,9 +327,11 @@ for icd_dir in /etc/OpenCL/vendors /usr/share/OpenCL/vendors; do
         fi
         base="$(basename "${resolved}")"
         add_lib "${resolved}" lib
-        install -d "${bundle}/share/OpenCL/vendors"
+        install -d "${bundle}/etc/OpenCL/vendors" "${bundle}/share/OpenCL/vendors"
         printf '%s\n' "${runtime}/lib/${base}" \
-            > "${bundle}/share/OpenCL/vendors/$(basename "${src}")"
+            > "${bundle}/etc/OpenCL/vendors/$(basename "${src}")"
+        cp -f -- "${bundle}/etc/OpenCL/vendors/$(basename "${src}")" \
+            "${bundle}/share/OpenCL/vendors/$(basename "${src}")"
     done
 done
 
@@ -466,30 +402,6 @@ fi
 # symlink-plus-SELinux-xattr pattern it corrupts.
 printf '%s\n' "${libs[@]}" | sort -u > "${bundle}/libs.list"
 
-vulkan_icds="$(find "${bundle}/share/vulkan/icd.d" -maxdepth 1 -type f -name '*.json' \
-    -printf "${runtime}/share/vulkan/icd.d/%f\n" 2>/dev/null | paste -sd: - || true)"
-egl_vendors="$(find "${bundle}/share/glvnd/egl_vendor.d" -maxdepth 1 -type f -name '*.json' \
-    -printf "${runtime}/share/glvnd/egl_vendor.d/%f\n" 2>/dev/null | paste -sd: - || true)"
-egl_platforms=""
-if compgen -G "${bundle}/share/egl/egl_external_platform.d/*.json" >/dev/null; then
-    egl_platforms="${runtime}/share/egl/egl_external_platform.d"
-fi
-opencl_vendors=""
-if compgen -G "${bundle}/share/OpenCL/vendors/*.icd" >/dev/null; then
-    opencl_vendors="${runtime}/share/OpenCL/vendors"
-fi
-vdpau_dir=""
-if compgen -G "${bundle}/lib/vdpau/*.so*" >/dev/null; then
-    vdpau_dir="${runtime}/lib/vdpau"
-fi
-
-{
-    [[ -n "${vulkan_icds}" ]] && printf 'VK_DRIVER_FILES=%s\n' "${vulkan_icds}"
-    [[ -n "${vulkan_icds}" ]] && printf 'VK_ICD_FILENAMES=%s\n' "${vulkan_icds}"
-    [[ -n "${egl_vendors}" ]] && printf '__EGL_VENDOR_LIBRARY_FILENAMES=%s\n' "${egl_vendors}"
-    [[ -n "${egl_platforms}" ]] && printf '__EGL_EXTERNAL_PLATFORM_CONFIG_DIRS=%s\n' "${egl_platforms}"
-    [[ -n "${opencl_vendors}" ]] && printf 'OCL_ICD_VENDORS=%s\n' "${opencl_vendors}"
-    [[ -n "${vdpau_dir}" ]] && printf 'VDPAU_DRIVER_PATH=%s\n' "${vdpau_dir}"
-} > "${fragment}"
-
-echo "Host graphics bundle (${bits}-bit): ${#libs[@]} libraries${vulkan_icds:+, Vulkan ICDs}${egl_vendors:+, EGL vendors}${opencl_vendors:+, OpenCL}"
+# Nix clients find this tree through the paths baked into their RUNPATH and
+# loaders (addDriverRunpath), so no host-wide environment variables are written.
+echo "Host graphics bundle (${bits}-bit): ${#libs[@]} libraries"

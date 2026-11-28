@@ -72,20 +72,19 @@ in
   targets.genericLinux = {
     enable = true;
 
-    # gregOS already bind-mounts the host GPU stack at /run/opengl-driver and
-    # exports the loader variables system-wide. Do not let Home Manager build and
-    # install a second, Nix-owned driver set: that would require `sudo` and
-    # would replace the kernel-matched host drivers again on the next boot.
+    # gregOS already bind-mounts the host GPU stack at /run/opengl-driver, and
+    # Nix binaries find it through their baked RUNPATH. Do not let Home Manager
+    # build and install a second, Nix-owned driver set: that would require
+    # `sudo` and would replace the kernel-matched host drivers again on the
+    # next boot.
     gpu.enable = false;
   };
 
-  # Keep the host driver tree on the search path for programs started from a
-  # Home Manager session, matching the image-wide environment.
-  home.sessionVariables = {
-    LD_LIBRARY_PATH = "/run/opengl-driver/lib";
-    LIBGL_DRIVERS_PATH = "/run/opengl-driver/lib/dri";
-    LIBVA_DRIVERS_PATH = "/run/opengl-driver/lib/dri";
-  };
+  # Nix binaries already look for the GPU drivers at /run/opengl-driver through
+  # the RUNPATH nixpkgs bakes into them, and libglvnd/the Vulkan loader search
+  # that tree for vendor and ICD files. Do not export loader variables here:
+  # host applications launched from a Home Manager session inherit them and
+  # would load the Nix driver copy instead of the host stack.
 
   # Home Manager manages its own generations once the first one is active.
   programs.home-manager.enable = true;

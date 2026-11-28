@@ -678,10 +678,12 @@ the timer's `OnCalendar`, to keep more history. Configurations seeded by an earl
 old `nix.gc` block; replace it with the template's `nixGc` service to get the three-generation floor.
 
 `targets.genericLinux.gpu` is deliberately disabled in the default configuration. gregOS already
-bind-mounts the host GPU stack at `/run/opengl-driver` and exports the loader variables system-wide;
-Home Manager's `gpu` module would instead build a second, Nix-owned driver set and require `sudo` to
-activate it, which would replace the kernel-matched host drivers until the next boot. Nix
-applications, including those installed by Home Manager, use the host bundle unchanged.
+bind-mounts the host GPU stack at `/run/opengl-driver`, and Nix binaries find it through the RUNPATH
+that nixpkgs' `addDriverRunpath` bakes into them (libglvnd and the Vulkan loader also search that tree
+for vendor and ICD files). Home Manager's `gpu` module would instead build a second, Nix-owned driver
+set and require `sudo` to activate it, which would replace the kernel-matched host drivers until the
+next boot. Nix applications, including those installed by Home Manager, use the host bundle unchanged
+without any host-wide loader variables.
 
 `nix profile add nixpkgs#…` and `nix profile remove …` also work without root, for imperative use.
 Home Manager and `nix profile` both manage `~/.nix-profile`; use one of them for a given profile. If
@@ -721,30 +723,38 @@ Nix applications load these drivers with their own glibc from nixpkgs. Current n
 new as this Fedora base, so the host drivers load cleanly; a very old nixpkgs pin may predate the
 symbols a current host driver uses.
 
-`gregos-nix-graphics.service` bind-mounts both bundles on every boot. The bundles stay trees of regular
-files in the image, so the OCI chunker never sees the symlink/xattr corruption pattern, and the
+`gregos-nix-graphics.service` bind-mounts both bundles on every boot. It also removes the legacy
+host-wide Nix graphics environment files and `/etc/environment` exports that older images installed,
+so a rebased deployment gets the corrected host environment automatically. The bundles stay trees of
+regular files in the image, so the OCI chunker never sees the symlink/xattr corruption pattern, and the
 read-only mounts are visible inside Nix's `buildFHSEnv` wrappers (umu-launcher, Faugus,
 Nix-installed Steam). Those wrappers bind `/run` but replace `/usr`, so a symlink farm into
 `/usr/lib/gregos/nix-graphics` would go dead inside them and Proton could not load an EGL/Vulkan driver.
 
 - **OpenGL / Vulkan / video**: host Mesa DRI, Vulkan, VA-API and VDPAU on AMD/Intel; the host NVIDIA
   userspace stack on the proprietary NVIDIA variants; and host Mesa NVK + Zink on `gregos-nova`.
+  Nix applications find both `/run/opengl-driver` and `/run/opengl-driver-32` through their own
+  RUNPATH (32-bit Nix builds get `/run/opengl-driver-32`), so no `nixGL` wrapper and no global
   `LD_LIBRARY_PATH`, `LIBGL_DRIVERS_PATH`, `LIBVA_DRIVERS_PATH`, `VDPAU_DRIVER_PATH`,
-  `VK_DRIVER_FILES`/`VK_ICD_FILENAMES`, `__EGL_VENDOR_LIBRARY_FILENAMES` and
-  `__EGL_EXTERNAL_PLATFORM_CONFIG_DIRS` include both `/run/opengl-driver` and
-  `/run/opengl-driver-32`, so 32-bit and 64-bit Nix applications use the bundles without a `nixGL`
-  wrapper. Vulkan layers are not bundled: the loader also scans the host layer directories, and
-  duplicating them would load every layer twice. Nix-installed layers are found through the
-  `XDG_DATA_DIRS` that `nix shell` sets.
+  `VK_DRIVER_FILES`/`VK_ICD_FILENAMES`, `__EGL_VENDOR_LIBRARY_FILENAMES` or
+  `__EGL_EXTERNAL_PLATFORM_CONFIG_DIRS` are needed. Those variables are deliberately not exported:
+  they would make host applications load the bundle copy first, and a partial or Nix-only driver
+  tree breaks NVIDIA compositors. Vulkan layers are not bundled: the loader also scans the host layer
+  directories, and duplicating them would load every layer twice. Nix-installed layers are found
+  through the `XDG_DATA_DIRS` that `nix shell` sets.
 - **NVIDIA CUDA**: `libcuda.so.1`, NVML, NVDEC/NVENC, OptiX and the other host NVIDIA compute libraries
-  are exposed in both runtime trees, where Nix CUDA packages expect them.
-  `__GLX_VENDOR_LIBRARY_NAME=nvidia` is set system-wide on the proprietary NVIDIA variants so Nix
-  Xwayland applications select the NVIDIA vendor; Wayland EGL picks `10_nvidia.json`. `gregos-nova` has
-  no CUDA or NVML: the open stack does not implement them, so the bundles carry NVK and Mesa's DRI
-  drivers only.
+  are exposed in both runtime trees, where Nix CUDA packages expect them. The proprietary variants also
+  carry `libGLX_nvidia`/`libEGL_nvidia`, `10_nvidia.json`, and the NVIDIA Vulkan ICD in both
+  architectures; libglvnd selects the vendor by querying the X server (`GLX_EXT_libglvnd`) and EGL uses
+  `10_nvidia.json`, exactly as on NixOS. On an unusual hybrid setup where Xwayland advertises the wrong
+  vendor, set `__GLX_VENDOR_LIBRARY_NAME=nvidia` for the affected application instead of system-wide.
+  `gregos-nova` has no CUDA or NVML: the open stack does not implement them, so the bundles carry NVK
+  and Mesa's DRI drivers only.
 - **Other compute**: the host ROCm/HSA/HIP libraries and `/opt/rocm/lib` (when present), Level Zero
   drivers, and OpenCL ICDs (Mesa Rusticl, Intel, NVIDIA) are included where the corresponding
-  architecture provides them. `OCL_ICD_VENDORS` points Nix OpenCL clients at the bundles.
+  architecture provides them. Each bundle installs its ICDs under `etc/OpenCL/vendors`, where Nix's
+  `ocl-icd` looks by default (`/run/opengl-driver/etc/OpenCL/vendors`), with a copy under
+  `share/OpenCL/vendors` for loaders that scan XDG data directories.
 - **Device access**: a udev rule adds logind `uaccess` ACLs for the active seat user on DRM card/render
   nodes, `/dev/kfd` and `/dev/nvidia*`. Existing modes and group ownership are not changed; users who
   log in through a seat (the normal desktop case) get access without being added to additional groups.
@@ -939,10 +949,12 @@ games and anti-cheat systems may refuse to run or may be unstable, and power man
 laptops is less mature. If you need CUDA or maximum performance, use `gregos-nvidia` or
 `gregos-nvidia-open`.
 
-When rebasing from one of the proprietary variants, check `/etc/environment`: if it still contains
-`__GLX_VENDOR_LIBRARY_NAME=nvidia`, remove that line and reboot. The nova image does not set it, but a
-locally modified `/etc/environment` survives a `bootc switch` and would keep pointing libglvnd at the
-proprietary GLX vendor that is no longer installed.
+When rebasing from one of the proprietary variants, check `/etc/environment` and
+`/usr/lib/environment.d/`: an older deployment may still contain
+`__GLX_VENDOR_LIBRARY_NAME=nvidia`. Remove that line/file and reboot. Current images no longer set it;
+libglvnd queries the running X server for the vendor. A locally modified `/etc/environment` survives a
+`bootc switch`, so a leftover line would keep pointing libglvnd at the proprietary GLX vendor that is
+no longer installed on `gregos-nova`.
 
 Verify the stack with:
 
