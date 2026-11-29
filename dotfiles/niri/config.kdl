@@ -1,6 +1,6 @@
 window-rule {
   // Rounded corners for a modern look.
-  geometry-corner-radius 20
+  geometry-corner-radius 16
 
   // Clips window contents to the rounded corner boundaries.
   clip-to-geometry true
@@ -131,6 +131,7 @@ binds {
 
 layout {
     default-column-width { proportion 0.5; }
+    gaps 8
 }
 
 layer-rule {
