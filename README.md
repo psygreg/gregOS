@@ -77,7 +77,9 @@ environment with a tiling-compositor setup:
   supports it and suspends otherwise; on AC with an external display it keeps the session alive in
   clamshell mode with the internal panel off, and unplugging power or the display falls back to the
   battery-preserving action. Suspends use `s2idle` on AC and `deep` (S3) on battery when the
-  firmware exposes them. See [Laptop lid and clamshell mode](#laptop-lid-and-clamshell-mode).
+  firmware exposes them. At 5% battery or below the session runs `niri-resume save-shutdown` (and
+  UPower has a 3% no-session fallback) instead of letting the machine die. See
+  [Laptop lid and clamshell mode](#laptop-lid-and-clamshell-mode).
 - **[LinuxToys](https://github.com/psygreg/linuxtoys)** is layered on top, installed at build time from the
   `.rpm` asset of its latest GitHub release — so every image build automatically picks up the newest
   version. It replaces Bazaar and Bold Brew as the image's software and system manager. Its well-known optimization tweaks are also baked into the image.
@@ -327,6 +329,29 @@ install suspends; create a swap file or partition (see
 [Swap: zswap instead of zram](#swap-zswap-instead-of-zram)) if you want hibernate. The EAC2 boot
 baseline's `lockdown=integrity` is another restriction that can make logind report hibernation as
 unavailable on a given machine.
+
+**Critical battery:** at 5% or below on battery, the niri session saves itself through the usual
+path. `gregos-clamshell` checks the battery on every poll and runs `niri-resume save-shutdown` — the
+same command as Noctalia's Shut Down action — which writes the session snapshot first and then powers
+off. This happens whether the lid is open or closed. If `niri-resume` fails before the action, the
+daemon falls back to `systemctl poweroff`, matching the `||` fallback in the shipped session
+actions.
+
+UPower is the system-wide backstop for the cases where no niri session exists: the Noctalia greeter,
+a TTY, or a stopped/broken session daemon. It is a system daemon and cannot run `niri-resume`, so its
+drop-in `/etc/UPower/UPower.conf.d/10-gregos-critical-battery.conf` acts lower, at 3%:
+`PercentageCritical=6.0`, `PercentageAction=3.0`, `CriticalPowerAction=PowerOff`. UPower waits
+briefly after the threshold, then requests a normal systemd shutdown through logind — filesystems
+are flushed and services stop in order, but there is no niri session to snapshot in that case. The
+6% warning still appears before the session daemon's 5% action.
+
+Neither the session daemon nor UPower can run while the machine is suspended. If the firmware wakes
+the system at the critical level (many laptops do), the session daemon gets its chance to save and
+UPower can still perform the fallback poweroff; if the firmware does not wake it, the hardware cuts
+power and no operating system can make that graceful. For a machine that stays asleep and unplugged
+for a long time, hibernate instead of leaving it in `s2idle`.
+`busctl call org.freedesktop.UPower /org/freedesktop/UPower org.freedesktop.UPower GetCriticalAction`
+shows the action UPower resolved from its configuration.
 
 A sleep state is fixed at the moment the machine goes to sleep. Linux cannot promote `s2idle` to S3
 or turn a running suspend into hibernation while suspended, and firmware cannot write a hibernation

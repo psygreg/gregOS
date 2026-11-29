@@ -1243,16 +1243,19 @@ for noctalia_actions_file in /usr/share/gregos/noctalia/15-gregos-session-action
     done
 done
 
-### Laptop lid, clamshell mode and sleep states
+### Laptop lid, clamshell mode, sleep states and critical battery
 ##
-## The image ships five pieces for laptop power behavior:
+## The image ships six pieces for laptop power behavior:
 ##
 ##   /usr/libexec/gregos/clamshell
-##       The session's lid handler. It reads the lid state, the AC state and
-##       the DRM connectors, turns internal panels off/on through niri's IPC,
-##       and runs hibernate or suspend. On battery it hibernates when logind
-##       reports availability (CanHibernate) and suspends otherwise; on AC it
-##       suspends and lets the sleep-state hook pick the fast state.
+##       The session's lid and battery handler. It reads the lid state, the AC
+##       state, the battery capacity and the DRM connectors, turns internal
+##       panels off/on through niri's IPC, and runs hibernate or suspend. On
+##       battery it hibernates when logind reports availability (CanHibernate),
+##       suspends otherwise, and at <= 5% on battery it saves the session
+##       through "niri-resume save-shutdown" and powers off (falling back to
+##       systemctl poweroff), which also covers a lid close at that level; on
+##       AC it suspends and lets the sleep-state hook pick the fast state.
 ##
 ##   /usr/lib/systemd/system-sleep/50-gregos-sleep-state
 ##       Runs before every suspend (lid policy, Noctalia idle and Lock &
@@ -1280,19 +1283,28 @@ done
 ##       HandleLidSwitchExternalPower and defaults HandleLidSwitchDocked to
 ##       ignore, which would leave a docked laptop awake on battery.
 ##
+##   /etc/UPower/UPower.conf.d/10-gregos-critical-battery.conf
+##       The last-resort critical-battery guard. The normal 5% path runs in
+##       the niri session through niri-resume save-shutdown. UPower is a
+##       system daemon and cannot run that user command, so at 3% on battery it
+##       requests a clean logind PowerOff for the greeter, a TTY, or a stopped
+##       or broken session daemon.
+##
 ## Losing any piece silently reverts lid handling to logind's plain suspend
-## (or worse, logind's ignore when docked) or leaves every suspend on the
-## kernel default state, so verify the whole chain here, plus syntax checks of
-## the Python daemon and the sleep hook. The daemon is a long-running process
-## started at login: a syntax error would show up as a restart loop on a
-## user's laptop, not as a build failure, without this check.
+## (or worse, logind's ignore when docked), leaves every suspend on the kernel
+## default state, or removes the emergency shutdown, so verify the whole chain
+## here, plus syntax checks of the Python daemon and the sleep hook. The daemon
+## is a long-running process started at login: a syntax error would show up as
+## a restart loop on a user's laptop, not as a build failure, without this
+## check.
 
 for clamshell_file in \
     /usr/libexec/gregos/clamshell \
     /usr/lib/systemd/system-sleep/50-gregos-sleep-state \
     /usr/lib/systemd/user/gregos-clamshell.service \
     /usr/lib/systemd/user/niri.service.d/10-gregos-clamshell.conf \
-    /etc/systemd/logind.conf.d/10-gregos-lid.conf; do
+    /etc/systemd/logind.conf.d/10-gregos-lid.conf \
+    /etc/UPower/UPower.conf.d/10-gregos-critical-battery.conf; do
     if [[ ! -e "${clamshell_file}" ]]; then
         echo "clamshell support file is missing: ${clamshell_file}" >&2
         exit 1
@@ -1351,6 +1363,44 @@ if ! grep -qF 'CanHibernate' /usr/libexec/gregos/clamshell; then
     echo "the clamshell daemon no longer checks whether hibernation is available" >&2
     exit 1
 fi
+
+# The emergency shutdown is delegated to UPower so it also works without a
+# user session. Verify the package, the drop-in support and the settings; a
+# base change or a lost drop-in would otherwise let a laptop drain to 0% and
+# lose data instead of shutting down cleanly.
+if ! rpm -q upower >/dev/null 2>&1; then
+    echo "upower is missing; the critical-battery shutdown would not run" >&2
+    exit 1
+fi
+if [[ ! -x /usr/libexec/upowerd ]]; then
+    echo "upowerd is missing; the critical-battery shutdown would not run" >&2
+    exit 1
+fi
+if ! grep -aq 'UPower.conf.d' /usr/libexec/upowerd; then
+    echo "the installed upowerd does not support UPower.conf.d drop-ins" >&2
+    exit 1
+fi
+for upower_setting in \
+    'UsePercentageForPolicy=true' \
+    'PercentageCritical=6.0' \
+    'PercentageAction=3.0' \
+    'CriticalPowerAction=PowerOff'; do
+    if ! grep -qxF "${upower_setting}" \
+        /etc/UPower/UPower.conf.d/10-gregos-critical-battery.conf; then
+        echo "'${upower_setting}' is missing from the critical-battery UPower drop-in" >&2
+        exit 1
+    fi
+done
+for critical_battery_marker in \
+    'CRITICAL_BATTERY_PERCENT' \
+    'niri-resume' \
+    'save-shutdown' \
+    'poweroff'; do
+    if ! grep -qF "${critical_battery_marker}" /usr/libexec/gregos/clamshell; then
+        echo "'${critical_battery_marker}' is missing from the clamshell daemon's critical-battery guard" >&2
+        exit 1
+    fi
+done
 
 # Compile-check the daemon without leaving bytecode in the image.
 if ! PYTHONPYCACHEPREFIX=/tmp/gregos-pycache \

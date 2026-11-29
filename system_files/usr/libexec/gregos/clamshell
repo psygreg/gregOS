@@ -16,6 +16,12 @@
 #   lid closed on battery                 hibernate when logind reports it is
 #                                          available, otherwise suspend to the
 #                                          deepest state the platform offers.
+#   battery <= 5% on battery (awake)      save the session through
+#                                          "niri-resume save-shutdown" and
+#                                          power off. This covers a lid close
+#                                          at that level too. UPower has a 3%
+#                                          system-level fallback when no
+#                                          session daemon is running.
 #   lid closed on AC + external display   clamshell: turn the internal panel
 #                                          off and keep working from the
 #                                          external display.
@@ -58,6 +64,9 @@ NON_DISPLAY_CONNECTOR_PREFIXES = ("Writeback", "Virtual")
 POLL_SECONDS = 5
 CLAMSHELL_RECHECK_SECONDS = 10
 STARTUP_GRACE_SECONDS = 10
+CRITICAL_BATTERY_PERCENT = 5
+
+emergency_triggered = False
 
 
 class Mode(Enum):
@@ -180,6 +189,35 @@ def on_battery():
     if value is not None:
         return value
     return False
+
+
+def battery_capacity():
+    """Lowest system battery percentage, or None when it cannot be read.
+
+    Used for the session's 5% emergency path (niri-resume save-shutdown).
+    UPower's 3% PowerOff is the system-wide fallback when no session daemon is
+    running. On a dual-battery machine the lowest pack wins, which errs on the
+    safe side.
+    """
+    values = []
+    for supply in sorted(glob.glob(POWER_SUPPLY_GLOB)):
+        if read_text(os.path.join(supply, "type")) != "Battery":
+            continue
+        # Laptop/UPS batteries report scope "System"; peripheral batteries
+        # (a wireless mouse, a headset) report "Device" and must never drive
+        # the machine's emergency threshold.
+        if read_text(os.path.join(supply, "scope")) != "System":
+            continue
+        capacity = read_text(os.path.join(supply, "capacity"))
+        if capacity is None:
+            continue
+        try:
+            value = int(capacity)
+        except ValueError:
+            continue
+        if 0 <= value <= 100:
+            values.append(value)
+    return min(values) if values else None
 
 
 # --- external display -------------------------------------------------------
@@ -341,10 +379,11 @@ def hibernate_available():
     return result.returncode == 0 and result.stdout.strip().endswith('"yes"')
 
 
-def dispatch_sleep(verb):
-    # Run synchronously: on success this returns only after the system has
-    # resumed, and on failure (a block inhibitor, no suitable swap, a missing
-    # hibernate setup) its exit status lets the caller fall back.
+def run_systemctl(verb):
+    # Run synchronously. A suspend or hibernate returns after the system has
+    # resumed; a poweroff does not. On failure (a block inhibitor, no suitable
+    # swap, a missing hibernate setup) the exit status lets the caller fall
+    # back or log it.
     try:
         result = subprocess.run(
             ["systemctl", verb],
@@ -361,17 +400,80 @@ def dispatch_sleep(verb):
     return True
 
 
+def emergency_shutdown(capacity):
+    """Save the niri session through the usual path, then power off.
+
+    The shipped session actions run "niri-resume save-shutdown || systemctl
+    poweroff"; this is the same sequence from the battery watchdog. niri-resume
+    writes the snapshot first, so the next login restores the open apps.
+    """
+    log(f"battery at {capacity}% on battery: saving the session through niri-resume and shutting down")
+    env = dict(os.environ)
+    socket = niri_socket()
+    if socket is not None:
+        env["NIRI_SOCKET"] = socket
+    try:
+        result = subprocess.run(
+            ["niri-resume", "save-shutdown"],
+            capture_output=True,
+            text=True,
+            env=env,
+        )
+    except OSError as error:
+        log(f"could not run niri-resume save-shutdown: {error}")
+        result = None
+
+    if result is not None and result.returncode == 0:
+        return
+    if result is not None:
+        detail = result.stderr.strip() or result.stdout.strip()
+        log(f"niri-resume save-shutdown failed: {detail}")
+    log("falling back to systemctl poweroff")
+    run_systemctl("poweroff")
+
+
+def handle_critical_battery(on_battery_power, capacity):
+    """Run the emergency path once per critical-battery episode.
+
+    Returns True while the machine is in the critical state, whether the
+    shutdown was just started or already attempted, so the caller can skip
+    sleep/clamshell handling. The latch resets when AC returns or the battery
+    recovers, in case the shutdown attempt failed and the machine is still up.
+    """
+    global emergency_triggered
+
+    critical = (
+        on_battery_power
+        and capacity is not None
+        and capacity <= CRITICAL_BATTERY_PERCENT
+    )
+    if not critical:
+        emergency_triggered = False
+        return False
+
+    if not emergency_triggered:
+        emergency_triggered = True
+        emergency_shutdown(capacity)
+    return True
+
+
 def sleep_now(on_battery_power):
+    capacity = battery_capacity()
+    if on_battery_power and capacity is not None:
+        # A second check closes the tiny window between the loop's battery
+        # sample and this mode transition.
+        if handle_critical_battery(on_battery_power, capacity):
+            return
     if on_battery_power and hibernate_available():
         log("lid closed on battery: hibernating (hibernation is available)")
-        if dispatch_sleep("hibernate"):
+        if run_systemctl("hibernate"):
             return
         log("hibernation failed; falling back to suspend")
     elif on_battery_power:
         log("lid closed on battery: suspending (hibernation is not available)")
     else:
         log("lid closed on AC: suspending")
-    dispatch_sleep("suspend")
+    run_systemctl("suspend")
 
 
 # --- state machine ----------------------------------------------------------
@@ -390,9 +492,12 @@ def request_stop(signum, frame):
 
 
 def run():
-    if not has_lid_switch():
-        log("no lid switch detected; nothing to manage")
+    lid_present = has_lid_switch()
+    if not lid_present and battery_capacity() is None:
+        log("no lid switch or system battery detected; nothing to manage")
         return
+    if not lid_present:
+        log("no lid switch detected; running the critical-battery watchdog only")
 
     # The service starts with the session, before niri has finished probing
     # the DRM connectors. Give a dock a moment to settle so a slow external
@@ -406,6 +511,10 @@ def run():
         while True:
             lid_is_closed = lid_closed()
             on_battery_power = on_battery()
+            capacity = battery_capacity()
+            if handle_critical_battery(on_battery_power, capacity):
+                time.sleep(POLL_SECONDS)
+                continue
             external_display = external_monitor_connected()
             new_mode = desired_mode(lid_is_closed, on_battery_power, external_display)
 
