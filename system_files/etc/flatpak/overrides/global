@@ -1,19 +1,21 @@
 # Managed by gregOS - system-wide Flatpak override.
 #
 # Flatpak apps do not inherit the niri session environment. These variables
-# route them through ibus (started by the session, see dotfiles/niri/
-# config.kdl) so dead keys / compose sequences / full IME input work in
-# Flatpaks wherever the app's runtime carries the ibus input-context module.
+# select the toolkits' built-in XKB compose contexts so dead keys / compose
+# sequences work in Flatpaks:
 #
-# Safety: these only select which input-context module the toolkits load.
-# The module has to be inside the app's own sandbox, and runtimes differ — the
-# GNOME runtime ships the ibus module for GTK3 and GTK4, the freedesktop
-# runtime only for GTK3. Apps whose runtime lacks it simply log a warning and
-# fall back to their default input handling. Plain Latin input keeps working
-# either way. Where dead keys matter in such an app, override just that app
-# with GTK's built-in composer instead:
-#   flatpak override --user --env=GTK_IM_MODULE=simple <app-id>
+#   GTK_IM_MODULE=simple   GTK 4.20+ (GNOME 49+) no longer falls back to its
+#                          built-in dead-key/Compose handling on Wayland. The
+#                          "simple" context restores it, and it is compiled
+#                          into every GTK build, so it always works inside the
+#                          sandbox whatever runtime the app uses.
+#   QT_IM_MODULE=compose   Qt's built-in compose context; it must be in the
+#                          app's runtime. If it is missing, Qt logs a warning
+#                          and keeps its default input handling.
+#
+# gregOS ships no input-method daemon (iBus was removed: it was not effective
+# in the niri session). These variables only select local compose handling -
+# nothing starts or talks to a daemon.
 [Environment]
-GTK_IM_MODULE=ibus
-QT_IM_MODULE=ibus
-XMODIFIERS=@im=ibus
+GTK_IM_MODULE=simple
+QT_IM_MODULE=compose

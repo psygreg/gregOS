@@ -168,48 +168,25 @@ match the shipped files, leaving user edits untouched.
   app (`Mod+Comma`) manages the shell, and its polkit agent is pre-enabled via
   `~/.config/noctalia/10-gregos-defaults.toml`.
 - **Dead keys (compose/accented characters) work consistently in all apps** (GTK2/3/4 and Qt) with layouts
-  like `us-intl`, through **ibus**. Since GTK 4.20 (GNOME 49+), GTK no longer handles dead-key and
-  X11-style compose sequences itself on Wayland — it delegates to an input-method framework, and Qt's Wayland
-  text-input path likewise does no composing. Without a running input method, layouts like `us-intl` type
-  accents that never appear, and toolkit-builtin workarounds (`GTK_IM_MODULE=simple`, `QT_IM_MODULE=compose`)
-  behave inconsistently across apps. The image ships the full ibus stack (`ibus`, `ibus-gtk3`, `ibus-gtk4`,
-  plus Qt's ibus plugin from `qt6-qtbase-gui`) and the niri session starts `ibus-daemon -drx` and exports
-  `GTK_IM_MODULE=ibus`, `QT_IM_MODULE=ibus`, `XMODIFIERS=@im=ibus`, so every toolkit composes through ibus.
-  The ibus keyboard engine for this layout (`xkb:us:intl`) is preloaded as a dconf system default, so dead
-  keys work with no first-run setup. Engines/config is at `ibus-setup`.
+  like `us-intl`, through **XKB**: niri owns the keyboard layout and the toolkits compose dead keys and
+  Compose sequences from it. Since GTK 4.20 (GNOME 49+), GTK no longer falls back to its built-in handling
+  on Wayland, so the image sets `GTK_IM_MODULE=simple` (GTK's built-in compose context, compiled into every
+  GTK build) and `QT_IM_MODULE=compose` (Qt's compose context). They are set in niri's `environment` block
+  (`dotfiles/niri/config.kdl`), in `/usr/lib/environment.d/10-gregos-im.conf` for apps spawned by the systemd
+  user manager (D-Bus activation, e.g. the GNOME apps opened via "Open with…" in the file manager), and in
+  `/etc/flatpak/overrides/global` for Flatpaks, which do not inherit the host session environment.
 
-  Apps launched through D-Bus/systemd activation (the GNOME apps, e.g. the Text Editor opened via
-  "Open with…" in the file manager) are spawned by the systemd user manager instead of the session, with
-  the manager's environment rather than the caller's, so the niri session variables above never reached
-  them and they loaded no ibus module. The image therefore also ships the same variables as an
-  `environment.d` drop-in (`/usr/lib/environment.d/10-gregos-ibus.conf`), which the user manager reads at
-  startup: apps launched that way get the same IM environment and compose identically.
-  **One rule to keep in mind:** an ibus keyboard engine mirrors its own layout. With the preloaded
-  `xkb:us:intl` engine, accents match a `us-intl` XKB layout set in niri
-  (`input { keyboard { xkb { layout … } } }`); if niri's layout says something else, set the matching
-  ibus keyboard engine in `ibus-setup` (or change the engine). This is also why the shipped niri config
-  leaves the layout unset: it is a per-user choice.
-- **Full input-method (IME) input is ready out of the box.** The engine set for the locales that need real
-  IME is pre-installed — Japanese (`ibus-anthy`), Simplified Chinese (`ibus-libpinyin`), Traditional
-  Chinese (`ibus-chewing`, plus `xkb:us…` Bopomofo alternatives), Korean (`ibus-hangul`), Thai and the
-  wider catalogue through `ibus-m17n`, and the predictive `ibus-typing-booster` (emoji/unicode). The IME
-  engines sit inactive next to the preloaded keyboard engine: plain Latin/dead-key input keeps working for
-  everyone until the user adds an IME — open `ibus-setup`, add the wanted engine (e.g. "Anthy" or
-  "Intelligent Pinyin"), and switch engines with the default
-  toggle (usually `Ctrl+Space`).
-  Flatpak support is automatic: the image ships a system-wide override (`/etc/flatpak/overrides/global`)
-  that injects the same IM environment into every Flatpak. It only selects which input-context module the
-  toolkits load, and how much it helps depends on the app's runtime — the ibus module has to be *inside*
-  the sandbox, and runtimes differ: the GNOME runtime ships it for GTK3 **and** GTK4, the freedesktop
-  runtime only for GTK3. So GTK4 apps on the freedesktop runtime, and Qt apps in general, have no ibus
-  module to load and get their default input handling back (a warning in the log, plain Latin input still
-  fine). For such an app where dead keys specifically matter, override it alone with GTK's built-in
-  composer, which is compiled into every GTK build:
-  `flatpak override --user --env=GTK_IM_MODULE=simple <app-id>`.
-  One known gap: Chromium/Electron apps need `--enable-wayland-ime` on their command line (e.g. via
-  `~/.config/chromium-flags.conf` or the app's own flags file) to take part in the Wayland input-method path.
-  Note that existing homes with a user-modified niri `config.kdl` keep that file, so those users need to
-  apply the same `environment` and `spawn-at-startup` changes by hand.
+  **No input-method daemon is shipped.** iBus was removed because it did not work effectively in the niri
+  session; keeping it only added a daemon and toolkit modules that could disagree with the compositor's
+  layout. The two variables above only select local toolkit compose handling — they do not start or talk to a
+  daemon. Set the XKB layout itself in niri's `input { keyboard { xkb { layout … } } }` block (e.g.
+  `us-intl`); it is a per-user choice, which is why the shipped config leaves it unset.
+- **No input methods (IME) are pre-installed.** Japanese, Chinese, Korean and other IMEs are not part of the
+  image. Users who need one can layer a framework (iBus or Fcitx5) and point `GTK_IM_MODULE` /
+  `QT_IM_MODULE` at its module instead of the built-in `simple` / `compose` contexts. Note that existing
+  homes with a user-modified niri `config.kdl` keep that file; those users should remove the old
+  `ibus-daemon` startup line, drop `XMODIFIERS`, and set `GTK_IM_MODULE "simple"` /
+  `QT_IM_MODULE "compose"` by hand.
 
 ## Keyboard shortcuts
 

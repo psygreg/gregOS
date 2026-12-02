@@ -362,83 +362,89 @@ for just_file in /usr/share/ublue-os/just/*.just; do
 done
 shopt -u nullglob
 
-### Input method: ibus
+### Input method: XKB only (no input-method daemon)
 ##
-## GTK 4.20 (GNOME 49+) no longer implements dead-key/X11-style compose
-## sequences itself on Wayland: it delegates composing to an input-method
-## framework via the text-input protocol, and Qt's Wayland text-input path
-## likewise does no composing. So dead keys only appear in an app when a real
-## input method is RUNNING and the app is actually talking to it.
+## gregOS composes dead keys and Compose sequences through the keyboard
+## layout itself (XKB), not through an input-method daemon. niri owns the
+## layout and the toolkits use their built-in XKB compose contexts. Two
+## environment variables are needed on Wayland:
 ##
-## gregOS previously standardised on fcitx5, but Bazzite dropped the fcitx5
-## stack from its base image over packaging issues upstream. The image now
-## standardises on ibus, which the base ships complete and Fedora maintains:
+##   GTK_IM_MODULE=simple   GTK 4.20 (GNOME 49+) stopped falling back to its
+##                          built-in dead-key/Compose handling on Wayland and
+##                          now delegates to an input-method framework. The
+##                          "simple" input context restores the built-in path;
+##                          it is compiled into every GTK build, so it also
+##                          works inside Flatpak runtimes.
+##   QT_IM_MODULE=compose   Qt's built-in compose input context, the same
+##                          toolkit-level fallback for Qt apps.
 ##
-##   ibus                   core daemon + the XKB "keyboard" engines
-##   ibus-gtk3 / ibus-gtk4  input-context modules for GTK3 / GTK4
-##   (Qt5/Qt6 ship their own ibus input-context plugin inside qt6-qtbase)
+## An input-method daemon is deliberately NOT shipped. gregOS used to install
+## and start iBus for this, but it was not effective in the niri session, and
+## running it only added a daemon, toolkit modules and dconf state that could
+## disagree with the compositor's keyboard layout. The variables above select
+## local compose handling only - nothing starts or talks to a daemon.
 ##
-## This section pins that stack explicitly so a future base image cannot
-## silently drop it, and adds the language engines:
+## The variables have to reach every way an app can start:
 ##
-##   ibus-anthy           Japanese (GoogleNotoSansCJK is already installed
-##                        for its glyph needs)
-##   ibus-libpinyin       Simplified Chinese (Pinyin)
-##   ibus-chewing         Traditional Chinese (Bopomofo/Zhuyin)
-##   ibus-hangul          Korean
-##   ibus-m17n            Thai, Vietnamese, Indic and the rest of the m17n
-##                        catalogue
-##   ibus-typing-booster  emoji/unicode prediction, works on any layout
+##   - Apps spawned by the niri session inherit them from niri's `environment`
+##     block (dotfiles/niri/config.kdl).
+##   - Flatpaks never see the host session environment; system_files carries
+##     /etc/flatpak/overrides/global (the system-wide override Flatpak merges
+##     for every installed app) so every sandbox gets them without any user
+##     action.
+##   - systemd/D-Bus activated apps (desktop files with DBusActivatable=true,
+##     e.g. the GNOME apps Text Editor, Loupe, Showtime, Disk Utility,
+##     Seahorse, Nautilus itself opened through "Open with..." in the file
+##     manager) are spawned as --gapplication-service children of the systemd
+##     user manager, not as children of the caller. That manager's
+##     environment was imported by niri-session before niri even started, so
+##     it never contains variables that only exist inside the niri session.
+##     system_files therefore carries /usr/lib/environment.d/10-gregos-im.conf:
+##     the user manager applies it at startup, so D-Bus-activated apps (and
+##     everything else started as a user unit) get the same toolkit contexts.
+##     Session-spawned apps see the variables twice with identical values,
+##     which is harmless, and a user's own ~/.config/environment.d keeps
+##     winning over /usr/lib settings.
 ##
-## ibus can run without any IME configured: its XKB "keyboard" engines
-## (xkb:us:intl:eng and friends, provided by ibus-engine-simple) compose dead
-## keys through ibus itself, so plain us-intl and other Latin layouts keep
-## working out of the box and the IME engines only become active when the
-## user selects one in ibus-setup.
+## The XKB layout itself stays a per-user choice: niri's shipped config leaves
+## it unset, so e.g. a us-intl layout expects the matching layout to be set in
+## niri's input section. With XKB only, the compositor layout is the single
+## source of truth.
+
+### Remove the iBus input-method stack
 ##
-## The niri session starts ibus-daemon (spawn-at-startup, replace + XIM so
-## Xwayland apps compose too) and exports
-## GTK_IM_MODULE/QT_IM_MODULE/XMODIFIERS=ibus (dotfiles/niri/config.kdl), so
-## GTK and Qt apps compose dead keys and accents through ibus. Engines are
-## user-configurable with the ibus-setup GUI.
+## Bazzite's base image ships iBus and its language engines. gregOS does not
+## use them (see above), so remove the whole cluster - otherwise the base can
+## keep re-introducing a daemon, GTK modules and dconf defaults that we no
+## longer configure, and a user could still activate iBus by accident.
 ##
-## To keep dead-key composing identical for every fresh account, system_files
-## carries a dconf system default (/etc/dconf/db/local.d/00-gregos-ibus)
-## preloading the xkb:us:intl keyboard engine, so us-intl composes without
-## any first-run input-method action; users override it in ibus-setup.
-##
-## Flatpak apps do not inherit session environment. system_files carries
-## /etc/flatpak/overrides/global (the system-wide override Flatpak merges for
-## every installed app) so Flatpaks get the same IM environment without any
-## user action. Setting these env vars only switches which input-context
-## module the toolkits load. The module must be inside the app's sandbox and
-## runtimes differ: the GNOME runtime ships it for GTK3 and GTK4, the
-## freedesktop runtime only for GTK3. Apps whose runtime lacks it log a
-## warning and fall back to their default input handling — the env override
-## never breaks plain (Latin, dead-key) input. See the README for the
-## per-app `GTK_IM_MODULE=simple` fallback.
-##
-## There is a third launch path that sees NONE of the above: systemd/D-Bus
-## activation of desktop apps. When a .desktop file sets DBusActivatable=true
-## (all of the GNOME apps Text Editor, Loupe, Showtime, Disk Utility,
-## Seahorse, Nautilus itself, ...), launching it through
-## org.freedesktop.Application — which is exactly what a file manager's
-## "Open with..." context menu does — does not fork/exec the app as a child
-## of the caller. The app is spawned as a --gapplication-service child of
-## the systemd user manager, with the manager's environment instead of the
-## caller's. That manager environment is imported from the login flow by
-## niri-session (systemctl --user import-environment) BEFORE niri runs, so
-## it never contains variables that only exist inside the niri session: apps
-## spawned this way have no GTK_IM_MODULE, and since GTK 4.20 delegates
-## dead-key composing to an input-method framework (the rationale at the top
-## of this section), dead keys were dead precisely in those apps while
-## working from each launcher-spawned app. system_files therefore carries
-## /usr/lib/environment.d/10-gregos-ibus.conf, the same variables as a
-## systemd environment.d drop-in: the user manager applies it at startup, so
-## D-Bus-activated apps (and everything else started as a user unit) inherit
-## the IM environment too. Session-spawned apps then see the variables twice
-## with identical values, which is harmless, and a user's own
-## ~/.config/environment.d keeps winning over /usr/lib settings.
+## Only names that are actually installed are passed to dnf, and weak deps are
+## disabled so a package's Recommends cannot pull iBus back in. plasma-desktop
+## is the only other consumer of ibus-libs in the base image, and the desktop
+## cleanup above removes it before this runs. The engine backends
+## (anthy-unicode, libchewing, libhangul, libpinyin/libpinyin-data,
+## m17n-db/m17n-lib) are pulled in only by the iBus engines; once those are
+## gone nothing requires them, and an image with no IME should not keep their
+## dictionaries around.
+
+ibus_pkgs=""
+for ibus_pkg in ibus ibus-libs ibus-panel ibus-setup python3-ibus \
+                ibus-gtk3 ibus-gtk4 ibus-anthy ibus-anthy-python ibus-chewing \
+                ibus-hangul ibus-libpinyin ibus-m17n ibus-typing-booster \
+                anthy-unicode libchewing libhangul libpinyin libpinyin-data \
+                m17n-db m17n-lib; do
+    if rpm -q "${ibus_pkg}" >/dev/null 2>&1; then
+        ibus_pkgs+=" ${ibus_pkg}"
+    fi
+done
+
+if [[ -n "${ibus_pkgs// /}" ]]; then
+    echo "Removing the iBus input-method stack:${ibus_pkgs}"
+    # shellcheck disable=SC2086  # intentional word-splitting of the list
+    dnf5 -y --setopt=install_weak_deps=False remove ${ibus_pkgs}
+else
+    echo "No iBus packages are installed; skipping"
+fi
 
 ### Install selected cross-desktop applications
 ##
@@ -469,16 +475,7 @@ dnf5 install -y \
     showtime \
     kde-connect \
     wlsunset \
-    cava \
-    ibus \
-    ibus-gtk3 \
-    ibus-gtk4 \
-    ibus-anthy \
-    ibus-hangul \
-    ibus-libpinyin \
-    ibus-chewing \
-    ibus-m17n \
-    ibus-typing-booster
+    cava
 
 ### Keep image thumbnailers
 ##
@@ -691,51 +688,39 @@ if grep -rq 'btrfs-assistant' /usr/share/ublue-os/just/ 2>/dev/null; then
     exit 1
 fi
 
-### Verify the input-method stack survived every removal
+### Verify the XKB-only input setup
 ##
-## The ibus stack is installed in the transaction above, and the debloat right
-## after it drops another batch of packages. dnf removal drags out dependents
-## too, so one wrong entry in a removal list would silently take the input
-## method with it and bring the dead-key bug straight back. Fail the build
-## instead:
+## The iBus stack is removed in the input-method section above. Three things
+## have to hold afterwards:
 ##
-##   1. ibus and its toolkit input-context modules have to be installed -
-##      without them GTK/Qt have nothing to compose with (the whole point of
-##      the section above),
-##   2. the XKB "keyboard" engine catalog has to be present (it is what
-##      composes dead keys before any IME is configured),
-##   3. the bare `vi` has to survive the vim debloat (vim-minimal + vim-data),
-##   4. and fcitx5 has to actually be GONE - one input-method framework only,
-##      so a future base image that re-grows an fcitx5 autostart cannot race
-##      ibus.
+##   1. no iBus package (daemon, toolkit module, engine or engine backend)
+##      survives the removal - Bazzite's base ships the full set, and a partial
+##      removal would leave modules that try to reach a daemon that is not
+##      running,
+##   2. the environment.d drop-in still carries the two toolkit variables, so
+##      D-Bus-activated apps keep their local XKB composing (checked after
+##      system_files is applied below),
+##   3. the bare `vi` survives the vim debloat, and fcitx5 stays gone - gregOS
+##      ships no input-method daemon at all, so no iBus or fcitx5 autostart can
+##      race the compositor's keyboard layout.
 
-for im_pkg in ibus ibus-gtk3 ibus-gtk4 ibus-anthy ibus-hangul ibus-libpinyin \
-              ibus-chewing ibus-m17n ibus-typing-booster; do
-    if ! rpm -q "${im_pkg}" >/dev/null 2>&1; then
-        echo "input-method package '${im_pkg}' is missing after the removal steps" >&2
+for ibus_pkg in ibus ibus-libs ibus-panel ibus-setup python3-ibus \
+                ibus-gtk3 ibus-gtk4 ibus-anthy ibus-anthy-python ibus-chewing \
+                ibus-hangul ibus-libpinyin ibus-m17n ibus-typing-booster \
+                anthy-unicode libchewing libhangul libpinyin libpinyin-data \
+                m17n-db m17n-lib; do
+    if rpm -q "${ibus_pkg}" >/dev/null 2>&1; then
+        echo "iBus package '${ibus_pkg}' is still installed after the input-method cleanup" >&2
         exit 1
     fi
 done
 
-if [[ ! -e /usr/sbin/ibus-daemon ]]; then
-    echo "ibus-daemon is missing (ibus incomplete)" >&2
-    exit 1
-fi
-
-if [[ ! -e /usr/lib64/gtk-3.0/3.0.0/immodules/im-ibus.so ]] \
-    || [[ ! -e /usr/lib64/gtk-4.0/4.0.0/immodules/libim-ibus.so ]] \
-    || [[ ! -e /usr/lib64/qt6/plugins/platforminputcontexts/libibusplatforminputcontextplugin.so ]]; then
-    echo "an ibus toolkit input-context module is missing (GTK3/GTK4/Qt6)" >&2
-    exit 1
-fi
-
-# The XKB keyboard engines live in the ibus "simple" component catalog; our
-# dconf default preloads xkb:us:intl:eng out of it, so the exact engine has to
-# exist (see dotfiles for what is preloaded).
-if ! grep -qw 'xkb:us:intl:eng' /usr/share/ibus/component/simple.xml 2>/dev/null; then
-    echo "ibus keyboard engine catalog (simple.xml) is missing xkb:us:intl:eng" >&2
-    exit 1
-fi
+for ibus_file in /usr/bin/ibus-daemon /usr/sbin/ibus-daemon; do
+    if [[ -e "${ibus_file}" ]]; then
+        echo "'${ibus_file}' is still present after the input-method cleanup" >&2
+        exit 1
+    fi
+done
 
 if ! command -v vi >/dev/null 2>&1; then
     echo "the bare 'vi' editor is missing after the vim debloat" >&2
@@ -744,7 +729,7 @@ fi
 
 for legacy_im_pkg in fcitx5 fcitx5-gtk fcitx5-qt fcitx5-configtool; do
     if rpm -q "${legacy_im_pkg}" >/dev/null 2>&1; then
-        echo "legacy input-method package '${legacy_im_pkg}' is installed; gregOS standardises on ibus only" >&2
+        echo "legacy input-method package '${legacy_im_pkg}' is installed; gregOS ships no input-method daemon" >&2
         exit 1
     fi
 done
@@ -869,38 +854,39 @@ fi
 
 cp -avf "/ctx/system_files"/. /
 
-# Rebuild the compiled dconf databases so the image-owned defaults are picked
-# up without any user action. The important one is ibus's own system database
-# (system-db:ibus, read through /etc/dconf/profile/ibus): the ibus defaults we
-# ship in /etc/dconf/db/ibus.d/50-gregos-defaults end up compiled into
-# /etc/dconf/db/ibus.
-if ! command -v dconf >/dev/null 2>&1; then
-    echo "dconf is not installed; cannot compile ibus's dconf defaults" >&2
-    exit 1
-fi
-dconf update
-if [[ ! -e /etc/dconf/db/ibus.d/50-gregos-defaults ]] || [[ ! -e /etc/dconf/db/ibus ]]; then
-    echo "ibus dconf defaults are not in place after dconf update" >&2
-    exit 1
-fi
-
 # The environment.d drop-in is the one channel that reaches systemd/D-Bus
-# activated apps (see the "third launch path" paragraph in the input-method
-# section above). It is applied from system_files with the copy above, so
-# this is the first point where it can be verified at all. Fail the build if
-# it is missing or incomplete: a future cleanup that removes the file
+# activated apps (see the "systemd/D-Bus activated apps" paragraph in the
+# input-method section above). It is applied from system_files with the copy
+# above, so this is the first point where it can be verified at all. Fail the
+# build if it is missing or incomplete: a future cleanup that removes the file
 # silently re-opens the "dead keys broken in every DBusActivatable=true app
 # opened from a file manager" bug, while the session looks fine. Check the
-# file AND its three assignments, since churn inside the file is just as
-# silent as the file itself going away.
-if [[ ! -e /usr/lib/environment.d/10-gregos-ibus.conf ]]; then
-    echo "ibus environment.d drop-in (system_files/usr/lib/environment.d/10-gregos-ibus.conf) is missing from the build root" >&2
+# file AND its two assignments, since churn inside the file is just as silent
+# as the file itself going away.
+if [[ ! -e /usr/lib/environment.d/10-gregos-im.conf ]]; then
+    echo "input-method environment.d drop-in (system_files/usr/lib/environment.d/10-gregos-im.conf) is missing from the build root" >&2
     exit 1
 fi
 
-for im_env_assignment in GTK_IM_MODULE=ibus QT_IM_MODULE=ibus XMODIFIERS=@im=ibus; do
-    if ! grep -qF "${im_env_assignment}" /usr/lib/environment.d/10-gregos-ibus.conf; then
-        echo "'${im_env_assignment}' is missing from /usr/lib/environment.d/10-gregos-ibus.conf" >&2
+for im_env_assignment in GTK_IM_MODULE=simple QT_IM_MODULE=compose; do
+    if ! grep -qF "${im_env_assignment}" /usr/lib/environment.d/10-gregos-im.conf; then
+        echo "'${im_env_assignment}' is missing from /usr/lib/environment.d/10-gregos-im.conf" >&2
+        exit 1
+    fi
+done
+
+# Flatpaks do not inherit the session or user-manager environment, so the
+# system-wide override is their only channel for the same toolkit contexts.
+# Verify it in the build root too: dropping it silently re-opens dead keys in
+# every Flatpak while native apps keep working.
+if [[ ! -e /etc/flatpak/overrides/global ]]; then
+    echo "Flatpak global override (system_files/etc/flatpak/overrides/global) is missing from the build root" >&2
+    exit 1
+fi
+
+for im_env_assignment in GTK_IM_MODULE=simple QT_IM_MODULE=compose; do
+    if ! grep -qF "${im_env_assignment}" /etc/flatpak/overrides/global; then
+        echo "'${im_env_assignment}' is missing from /etc/flatpak/overrides/global" >&2
         exit 1
     fi
 done
@@ -1205,6 +1191,24 @@ fi
 # below would never fire and the power button would suspend instead.
 if ! grep -qF 'disable-power-key-handling' /etc/niri/config.kdl; then
     echo "disable-power-key-handling is missing from the shipped niri config" >&2
+    exit 1
+fi
+
+# Dead keys have to keep working without an input-method daemon: niri's
+# environment must point GTK and Qt at their built-in XKB compose contexts,
+# and the old iBus autostart (or an XMODIFIERS pointing at a daemon that no
+# longer exists) must not come back through a config update.
+if ! grep -qF 'GTK_IM_MODULE "simple"' /etc/niri/config.kdl \
+    || ! grep -qF 'QT_IM_MODULE "compose"' /etc/niri/config.kdl; then
+    echo "the XKB input-context variables are missing from the shipped niri config" >&2
+    exit 1
+fi
+
+if grep -qF -e 'spawn-at-startup "ibus-daemon"' \
+    -e 'GTK_IM_MODULE "ibus"' \
+    -e 'QT_IM_MODULE "ibus"' \
+    -e 'XMODIFIERS "@im=ibus"' /etc/niri/config.kdl; then
+    echo "the shipped niri config still references the removed iBus stack" >&2
     exit 1
 fi
 
