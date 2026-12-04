@@ -1259,7 +1259,6 @@ for noctalia_shell_file in /usr/share/gregos/noctalia/11-gregos-shell-defaults.t
         exit 1
     fi
     for shell_default in 'position = "top"' \
-                         'background_opacity = 0.7' \
                          'center = [ "clock", "media" ]' \
                          'display_mode = "graphic"' \
                          'show_label = false' \

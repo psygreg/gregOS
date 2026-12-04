@@ -1,0 +1,342 @@
+# gregOS — Architecture
+
+> Companion to `AGENTS.md` (rules) — this document describes *how the project is structured*, not *how to work in it*.
+
+## 1. What gregOS is
+
+gregOS is a family of **bootc/OCI desktop images** built on **Universal Blue Bazzite (Fedora Atomic)**. It keeps Bazzite's kernel, drivers, gaming stack, `ujust`, Bazzite Portal, Waydroid, Cockpit and audio stack, but replaces the stock desktop with **niri** (a scrollable-tiling Wayland compositor) + **Noctalia** (bar, launcher, control center, notifications, lock screen, wallpaper, OSDs, clipboard, tray and polkit agent) + **Noctalia Greeter** under **greetd**. KDE Plasma and GNOME are removed, and **LinuxToys** — installed from its latest GitHub release — replaces Bazaar and Bold Brew as the image's software and system manager.
+
+The published OCI variants are all x86_64:
+
+| Variant | Base image | GPU stack |
+|---|---|---|
+| `gregOS` | `ghcr.io/ublue-os/bazzite:stable` | Mesa (AMD/Intel, including integrated graphics) |
+| `gregOS-nvidia` | `ghcr.io/ublue-os/bazzite-nvidia:stable` | proprietary NVIDIA driver (Maxwell/Pascal, GTX 750/750 Ti) |
+| `gregOS-nvidia-open` | `ghcr.io/ublue-os/bazzite-nvidia-open:stable` | open kernel modules, proprietary userspace (Turing/RTX 20xx and newer) |
+| `gregOS-nova` | `ghcr.io/ublue-os/bazzite:stable` | fully open: nouveau + GSP firmware, Mesa NVK + Zink |
+
+All four share one `Containerfile` and one `build_files/build.sh`; `BASE_IMAGE` selects the base and `IMAGE_VARIANT` selects the userspace stack (`standard`, `nvidia`, `nvidia-open`, `nova`). The `build.yml` matrix is the source of truth for what is published. CI builds the OCI image, rechunks it with rpm-ostree, tags it and signs it with cosign; `build-disk.yml` can turn the published OCI image into qcow2/Anaconda ISO media with bootc-image-builder.
+
+**Layering and immutability policy in one paragraph.** Everything the image owns lives under `/usr` and `/etc` (with the deliberate `/snap` symlink and the `/nix` mount point at the root) and is replaced atomically by a bootc deployment. Everything mutable lives in `/var` (the Nix store backing directory, snapd state, Flatpak applications, user homes, Home Manager profiles) and survives image updates. The only bridges between the two are a small set of boot-time units that bind-mount or seed state: `nix.mount`, `gregos-nix-store.service`, `gregos-nix-graphics.service`, the config seeders, the snap mount units and the Nix daemon. Build-time code must never populate `/var` or `/nix` with runtime state; runtime services must never write into `/usr`.
+
+## 2. Repository tree (annotated)
+
+```
+gregOS/
+├── Containerfile                  # bootc build entrypoint: ctx stage, BASE_IMAGE/IMAGE_VARIANT, build.sh, bootc lint
+├── image-template.env             # image name/org/tag and the bootc-image-builder image
+├── Justfile                       # local/CI driver: build, rechunk, tagging, VM/ISO images, lint, format
+├── artifacthub-repo.yml           # ArtifactHub package metadata
+├── cosign.pub                     # public key used to verify published image signatures
+├── disk_config/
+│   ├── disk.toml                  # bootc-image-builder filesystem customization
+│   ├── iso-kde.toml               # Anaconda ISO kickstart (KDE installer)
+│   └── iso-gnome.toml             # Anaconda ISO kickstart (GNOME installer)
+├── build_files/
+│   ├── build.sh                   # every image modification: installs, removals, assertions, runtime wiring
+│   ├── nix-host-graphics.sh       # builds the 64-bit and 32-bit host GPU/compute bundles for Nix
+│   └── ghcurl                    # curl wrapper that uses the GITHUB_TOKEN build secret when present
+├── system_files/                  # image-owned files, mirrored to / and applied after the main RPM transactions
+│   ├── etc/
+│   │   ├── flatpak/               # global override + FlatPark remote
+│   │   ├── nix/nix.custom.conf    # trusted users, auto-optimise-store, nix-community cache
+│   │   ├── systemd/logind.conf.d/ # lid fallback + power-button policy
+│   │   └── UPower/UPower.conf.d/  # critical-battery fallback
+│   └── usr/
+│       ├── bin/home-manager       # launcher for the tracked Home Manager branch
+│       ├── lib/
+│       │   ├── bootc/kargs.d/     # EAC2, zswap and x86 gaming kernel arguments
+│       │   ├── environment.d/     # XKB input context + Nix environment
+│       │   ├── sysctl.d/          # TCP path-MTU probing
+│       │   ├── sysusers.d/        # greeter account and device groups
+│       │   ├── tmpfiles.d/        # snap, Nix and greeter state directories
+│       │   ├── udev/rules.d/      # uaccess ACLs for GPU/compute nodes
+│       │   └── systemd/           # system units, user units, sleep hook
+│       ├── libexec/gregos/        # runtime helpers (clamshell, seeders, Nix/graphics/greeter glue)
+│       └── share/
+│           ├── gregos/            # Home Manager + snap assets (niri/Noctalia/GnuPG are staged from dotfiles)
+│           └── niri/defaults/     # per-user niri wrapper that includes /etc/niri
+├── dotfiles/
+│   ├── gnupg/common.conf          # keyboxd disabled
+│   ├── niri/                      # compositor config + Noctalia theme include
+│   └── noctalia/                  # shell defaults: polkit agent, bar/dock/idle, session actions
+├── .github/
+│   ├── workflows/build.yml        # four-variant OCI build, rechunk, push and cosign signing
+│   ├── workflows/build-disk.yml   # bootc-image-builder qcow2/ISO media
+│   ├── renovate.json5             # pinned GitHub Action updates
+│   └── dependabot.yml             # weekly GitHub Actions updates
+└── .ai/                           # agent guidance, this map, and the long-term memory log
+```
+
+## 3. Build pipeline
+
+### 3.1 Containerfile
+
+`Containerfile` takes `BASE_IMAGE` (default `ghcr.io/ublue-os/bazzite:stable`) and `IMAGE_VARIANT` (default `standard`) as build arguments. A scratch `ctx` stage first copies `build_files/`, `system_files/` and `dotfiles/` so the final stage can bind-mount them at `/ctx` without baking the build scripts into the image. The final stage starts from the selected Bazzite base and runs a single `/ctx/build.sh` step with cache mounts for `/var/cache` and `/var/log`, a tmpfs `/tmp`, and the optional `GITHUB_TOKEN` secret used for authenticated GitHub API calls. The final `RUN bootc container lint` verifies the image layout and the bootc contract.
+
+### 3.2 Justfile and CI
+
+The `Justfile` is the developer and CI entrypoint:
+
+| Recipe | Role |
+|---|---|---|
+| `just build [image] [tag]` | Podman build with the variant's `BASE_IMAGE`/`IMAGE_VARIANT`, ArtifactHub/OCI labels, and the `GITHUB_TOKEN` secret when set. |
+| `just ostree-rechunk` | Flattens the built image with rpm-ostree's `compose build-chunked-oci`; this is the CI rechunk path. |
+| `just rechunk` | Alternative chunkah-based rechunk. |
+| `just build-qcow2` / `build-raw` / `build-iso` | Build bootc-image-builder media from the local image. |
+| `just rebuild-*` / `run-vm-*` / `spawn-vm` | Rebuild and boot the generated media for testing. |
+| `just check` / `just fix` | Validate or format Just syntax. |
+| `just lint` / `just format` | `shellcheck` / `shfmt` over every `*.sh` in the repository. |
+| `just clean` | Remove build artifacts. |
+
+`.github/workflows/build.yml` runs on pull requests to `main`, on pushes to `main` (README-only changes ignored), on a Tuesday schedule, and by manual dispatch. Its matrix has one entry per published variant; each runs `just check`, builds, rechunks, generates tags, and — only outside pull requests and on the default branch — pushes to GHCR and signs the digest with cosign. `build-disk.yml` uses bootc-image-builder for qcow2 and Anaconda ISO output and can upload the media to S3. Renovate and Dependabot keep the pinned Action versions current.
+
+### 3.3 `build_files/build.sh` stage map
+
+`build.sh` is the only place where the image is modified. Its stages run in this order:
+
+| Stage | What it does |
+|---|---|
+| Variant guard | Rejects an unknown `IMAGE_VARIANT`; `nova` must use the standard (non-NVIDIA) base. |
+| Desktop packages | `dnf5 install --refresh greetd niri noctalia qt6ct adw-gtk3-theme adwaita-* xdg-desktop-portal-* system-config-printer`; Terra is enabled only for `noctalia-greeter` and `nwg-look` (with `terra.repo_gpgcheck=0` because DNF5 5.4.6 can silently skip Terra when its repomd key fails to load, while RPM signature checking stays on). |
+| Fetched assets | Resolves the latest LinuxToys x86_64 RPM and the latest `niri-resume` binary through `ghcurl`, installs them and asserts that they exist. |
+| Removals | Game launchers (`steam`, `lutris`, `heroic`) plus Bazzite's Steam wrappers, ProtonPlus and Protontricks hooks; `zram-generator`; KDE Plasma/GNOME package sets; Bazaar; Bold Brew; the iBus stack; a debloat set (MariaDB server, `makemkv`, `stress-ng`, VirtualBox guest additions, full `vim` while keeping `vi`); the Btrfs Assistant/Snapper stack. |
+| Selected apps | Nautilus, GNOME Keyring + Seahorse (`gcr3` is present and asserted), GNOME Disks, Text Editor, Loupe, Showtime, BlackBox Terminal, KDE Connect, `wlsunset`, `cava`, `ffmpegthumbnailer` and the glycin thumbnailers. |
+| System files | `cp -avf /ctx/system_files/. /` after the desktop/removal RPM transactions, so image-owned units, drop-ins, kargs, tmpfiles, environment and configs win over package defaults. |
+| Integration assertions | Verifies the keyring chain and greetd PAM hooks, the XKB environment drop-ins, the bootc karg files, the thumbnailers, the desktop package set, and every removed stack. |
+| Variant configuration | NVIDIA bases get the NVIDIA shader-cache variable and the niri "Limit Free Buffer Pool On Wayland Compositors" application profile; `nova` installs/validates `nvidia-gpu-firmware` + Mesa NVK/Zink and writes `40-gregos-nova-gsp.toml`; all variants get the shader-cache drop-in. |
+| Desktop deployment | Copies `dotfiles/niri` and `dotfiles/noctalia` into `/etc/niri`, `/usr/share/gregos` and `/etc/skel`; validates both niri configs; asserts session-resume, tap-to-click, input, Noctalia bar/dock/idle defaults and the absence of theme colors in the shipped Noctalia include. |
+| Power policy | Verifies the clamshell daemon, sleep hook, logind fallbacks, UPower drop-in and niri/unit drop-in; compiles the daemon; runs a throwaway sysfs test of the sleep-state hook and the lid/battery parsing. |
+| GnuPG | Copies the keyboxd-disabled `common.conf` into the image and `/etc/skel`; asserts that the shipped file never enables keyboxd. |
+| Login manager | Writes `/etc/greetd/config.toml`, disables SDDM/plasma-login-manager/GDM, enables `greetd.service`, points `display-manager.service` at it, and enables the niri/GnuPG config-seed and zswap units. |
+| Snap | Installs `snapd`, `snapd-selinux` and `squashfuse`; creates `/snap -> var/lib/snapd/snap`; enables `snapd.socket` and the two self-bind mount units. |
+| Nix | Installs `busybox nix nix-daemon nix-legacy`; verifies packages, binaries, units, build users and the `/etc/zoneinfo` link; includes `nix.custom.conf`; validates `nix config show`; installs the Home Manager launcher/templates; installs 32-bit Mesa/NVIDIA libraries on x86_64; calls `nix-host-graphics.sh`; verifies both bundles; enables the Nix units and masks `nix-daemon.socket`. |
+| Final drift checks | Re-asserts that no game launcher or Btrfs snapshot package reappeared after the later package transactions. |
+
+### 3.4 `build_files/nix-host-graphics.sh`
+
+Builds the two host driver bundles consumed by Nix applications:
+
+- `64-bit`: `/usr/lib/gregos/nix-graphics` → `/run/opengl-driver`.
+- `32-bit` (x86_64 only): `/usr/lib/gregos/nix-graphics-32` → `/run/opengl-driver-32`.
+
+The script selects the correct library/DRI directories for the target bitness, copies the host's Mesa GLX/EGL/GLES/video, Vulkan ICD, NVIDIA userspace/CUDA, ROCm/HSA/HIP, Level Zero and OpenCL vendor libraries, plus DRI drivers and `/opt/rocm/lib` when present. It excludes glibc and the glvnd/Vulkan loaders themselves (Nix applications must keep their own), resolves the complete ELF `DT_NEEDED` closure, patches every copied ELF with an RPATH of `$runtime/lib:$runtime/lib/dri:$ORIGIN`, rewrites Vulkan/EGL/OpenCL descriptors to the runtime paths, and fails the build if any dependency is missing or if a host driver needs a newer `GLIBC_2.x` than the image provides. Every library entry is a regular file (hardlinks for version aliases, never symlinks), and `libs.list` is the manifest validated by `gregos-nix-graphics.service`. Vulkan layers are deliberately not bundled: the loader scans the host layer directories, and Nix-installed layers are found through the `XDG_DATA_DIRS` set by `nix shell`. Internally the script exposes `elf_bits()`, `resolve_host_lib()`, `add_lib()`, `add_glob()` and `rewrite_json()`; the first argument selects 64-bit vs 32-bit bundle construction.
+
+### 3.5 `build_files/ghcurl`
+
+A small `curl -fsSL` wrapper. When `/run/secrets/GITHUB_TOKEN` exists (CI), it adds a bearer token so GitHub API queries for the latest LinuxToys and `niri-resume` releases get the higher authenticated rate limit; local builds without the secret still work anonymously.
+
+## 4. Runtime flow
+
+### 4.1 Boot and login
+
+```
+bootc deployment
+├─ nix.mount ← var-home-nix.service (creates /var/home/nix)
+│    └─ gregos-nix-store.service → nix-store --init
+├─ gregos-nix-graphics.service → bind /run/opengl-driver and /run/opengl-driver-32
+├─ gregos-zswap-setup.service → mirrors zswap kargs to /sys/kernel/zswap
+├─ gregos-niri-config-seed.service → seeds/migrates niri + Noctalia defaults in existing homes
+├─ gregos-gnupg-config-seed.service → keeps keyboxd disabled in root and user homes
+├─ snapd.socket + var-lib-snapd-snap.mount + var-snap.mount
+└─ greetd.service
+     ├─ gregos-noctalia-greeter-setup.service (pulled in by the greetd drop-in)
+     └─ /usr/libexec/gregos/noctalia-greeter-render
+          └─ noctalia-greeter-session (bundled wlroots; auto renderer → pixman fallback)
+```
+
+`gregos-nix-store.service` runs before `nix-daemon.service` and `display-manager.service`; `gregos-nix-graphics.service` runs before `display-manager.service` so every session already sees the host graphics bundles. The Noctalia greeter runs as the `greeter` system account with `video`, `input` and `render` group access; its state lives under `/var/lib/noctalia-greeter`, not in the account's HOME.
+
+After authentication, `niri.service` starts the user session:
+
+```
+niri.service (user)
+├─ 10-gregos-clamshell.conf → gregos-clamshell.service (systemd-inhibit handle-lid-switch)
+├─ /usr/libexec/gregos/niri-display-setup → ~/.config/niri/gregos-display.kdl
+├─ xdg-desktop-portal + xdg-desktop-portal-gtk
+├─ noctalia
+└─ niri-resume restore
+```
+
+### 4.2 Desktop configuration and session resume
+
+- **Canonical compositor config:** `dotfiles/niri/config.kdl` is deployed to `/etc/niri/config.kdl`. It defines the Noctalia keybinds, media/brightness keys, screenshots, flat pointer acceleration, tap-to-click, the Noctalia window rule, the floating settings window rule, the backdrop layer rule, `disable-power-key-handling`, the XKB compose environment, and the startup order: portals → display setup → Noctalia → `niri-resume restore`.
+- **Per-user wrapper:** `system_files/usr/share/niri/defaults/config.kdl` is a three-line wrapper that includes `/etc/niri/config.kdl`. It is copied to `/etc/skel/.config/niri/config.kdl` for new accounts. Existing homes get it from `gregos-niri-config-seed.service`; an old full config is replaced only when both it and its Noctalia include are byte-for-byte identical to the shipped files, so user edits survive.
+- **Noctalia defaults:** `dotfiles/noctalia/10-gregos-defaults.toml` enables the polkit agent; `11-gregos-shell-defaults.toml` ships the reference top bar, the floating non-reserving dock and the 7/8/15-minute lock/screen-off/lock-and-suspend idle timers; `15-gregos-session-actions.toml` replaces Noctalia's session actions with `niri-resume save-*` commands and their plain fallbacks. Noctalia merges `~/.config/noctalia/*.toml` and stores GUI changes in `~/.local/state/noctalia/settings.toml`, which wins over the shipped defaults.
+- **Displays:** `niri-display-setup` reads `niri msg --json outputs`, picks each output's native resolution at its highest refresh rate, and writes `gregos-display.kdl` only when the content changes. Outputs declared by the user in any other `*.kdl` file are left alone.
+- **Session resume:** `niri-resume` is fetched as a single binary at build time and installed at `/usr/bin/niri-resume`. The Noctalia logout/reboot/shutdown actions, `Mod+Shift+E`, `Ctrl+Alt+Delete` and `XF86PowerOff` run `save-quit`, `save-reboot` or `save-shutdown` before performing the action. The next login's last `spawn-at-startup` entry runs `restore`, which relaunches the recorded command lines and re-places windows by workspace, size, maximized/fullscreen state and position. `niri-resume clear` skips one restore; `niri-resume list` shows what would be saved.
+- **Theming, shader cache and keybinds:** Qt apps use `qt6ct`, GTK apps use `adw-gtk3-theme` with `nwg-look`, the cursor is Adwaita, and the compositor keeps tap-to-click enabled. The shader-cache drop-in caps Mesa's cache (`MESA_SHADER_CACHE_MAX_SIZE=10G`) or the NVIDIA driver's cache (`__GL_SHADER_DISK_CACHE_SIZE`) through `systemd`'s `DefaultEnvironment`.
+
+### 4.3 Laptop lid, clamshell, sleep states and critical battery
+
+`gregos-clamshell.service` is a per-user service started by the `niri.service` drop-in (not by a niri `spawn-at-startup` line, so it also runs for users with an older, user-modified config). It wraps the Python daemon in `systemd-inhibit --what=handle-lid-switch --mode=block`, making the daemon the session's only lid handler. The daemon polls sysfs/UPower and niri's IPC:
+
+| State | Action |
+|---|---|
+| Lid open | Normal, internal panel on. |
+| Lid closed on battery | Hibernate when logind's `CanHibernate` says yes, otherwise suspend. |
+| Battery ≤ 5% on battery | `niri-resume save-shutdown` then power off; fallback `systemctl poweroff`. |
+| Lid closed on AC + external display | Clamshell: keep the session on the external display and turn the internal panel off through niri IPC. |
+| Lid closed on AC, no external display | Suspend. |
+| External display or AC unplugged in clamshell | Re-evaluate and take the battery-preserving action. |
+
+The internal panel is only turned off after niri reports an active external output, so a connector that claims to be connected but is not driven cannot leave the session displayless. Input devices deliberately do not participate in the condition.
+
+`/usr/lib/systemd/system-sleep/50-gregos-sleep-state` runs before every suspend and writes `/sys/power/mem_sleep`: `s2idle` on AC (fastest resume), `deep` (ACPI S3) on battery. It only handles the `mem` states; hibernate is a separate action chosen by callers. The empty marker `/etc/gregos/no-sleep-state-hook` opts out and leaves the kernel default in place. `10-gregos-lid.conf` pins logind's fallback (suspend on every lid close) outside the niri session; `10-gregos-power-button.conf` makes logind ignore short power-button presses and power off on a long press. UPower's `10-gregos-critical-battery.conf` is the last-resort 3% `PowerOff` when no session daemon can run `niri-resume` (the greeter, a TTY, a stopped session).
+
+### 4.4 Nix subsystem
+
+Nix comes from Fedora's packages for the official Nix implementation, installed as system packages (`nix`, `nix-daemon`, `nix-legacy`, plus `busybox` for the sandbox `/bin/sh`). The system-level pieces are only the daemon, the persistent store and the host graphics/compute bundle; everything else is user-level through flakes, `nix profile` or Home Manager.
+
+- **Store:** `/var/home/nix` is the persistent backing directory, bind-mounted at `/nix` by `nix.mount`. `gregos-nix-store.service` runs `nix-store --init` idempotently before the daemon starts, creates the runtime directories Fedora's tmpfiles do not cover on a separate mount, and removes legacy Determinate Nix links/profile state that would shadow `/usr/bin/nix`.
+- **Daemon:** `nix-daemon.service` is enabled and creates its own socket; `nix-daemon.socket` is masked because systemd would create the socket in the confined `init_t` domain, which SELinux does not allow inside the store.
+- **Configuration:** `/etc/nix/nix.custom.conf` is included by Fedora's `nix.conf`. It sets `trusted-users = root @wheel`, `auto-optimise-store = true`, and the `nix-community.cachix.org` binary cache with its verified key. The packaged nixpkgs/cache defaults and flakes come from Fedora; `NIX_SSL_CERT_FILE` points at the Fedora CA bundle and `NIXPKGS_ALLOW_UNFREE=1` in `/etc/environment` and `/usr/lib/environment.d/10-gregos-nix.conf`.
+- **Compatibility:** `/etc/zoneinfo -> /usr/share/zoneinfo` satisfies NixOS-style bubblewrap wrappers.
+- **Home Manager:** `/usr/bin/home-manager` runs `nix run github:nix-community/home-manager/<ref>` (the ref is `master`), seeding `~/.config/home-manager` from `/usr/share/gregos/home-manager` on the first `switch`/`build` when no `flake.nix` exists. The template pins `nixpkgs-unstable` + Home Manager `master`, maps `uname -m` to the Nix system string, allows unfree packages, enables `targets.genericLinux` but keeps `gpu.enable = false` (the host bundle already provides the GPU), and installs `home.packages`. A weekly user timer deletes Home Manager/`nix profile` generations older than 14 days while always keeping the newest three, then collects unreferenced store paths.
+- **Graphics:** `build_files/nix-host-graphics.sh` builds the bundles; `gregos-nix-graphics.service` bind-mounts them read-only at `/run/opengl-driver` and `/run/opengl-driver-32` before the display manager. Nix binaries find them through the RUNPATH nixpkgs bakes into them; no host-wide loader variables are exported. The udev rule adds logind `uaccess` ACLs for `/dev/dri/card*`, `/dev/dri/renderD*`, `/dev/kfd` and `/dev/nvidia*`.
+
+### 4.5 Package and application layer
+
+- **LinuxToys:** the RPM from the latest GitHub release is installed at build time. Its first-launch setup performs the image's post-install steps and it manages Flatpak, Snap, Homebrew, distro packages and Nix installations from one UI. It replaces Bazaar and Bold Brew.
+- **Flatpak:** the base's Flathub remote remains, and `/etc/flatpak/remotes.d/flatpark.flatpakrepo` pre-enables the FlatPark community hub for every user. `/etc/flatpak/overrides/global` injects the XKB compose variables into every sandbox.
+- **Snap:** `snapd`, `snapd-selinux` and `squashfuse` ship in the image. The `/snap -> var/lib/snapd/snap` symlink is baked in because the immutable root cannot create it at runtime; `tmpfiles.d/gregos-snapd.conf` recreates snapd's `/var` tree on every boot; the two self-bind mount units provide the shared propagation snap refreshes need; `snapd.socket` is enabled and the daemon starts on first use. SELinux is enforcing, but Fedora has no AppArmor, so snaps run without AppArmor confinement.
+- **Homebrew:** remains available from the Bazzite base; only the Bold Brew wrapper is removed.
+- **Gaming stack:** the image ships no Steam/Lutris/Heroic, ProtonPlus or Protontricks, but keeps gamescope, GPU drivers, 32-bit libraries, the Nix graphics bundles and the Proton/Wine file-descriptor limit. EAC2 and x86 gaming kernel arguments ship under `/usr/lib/bootc/kargs.d/`; launchers and tools are installed through LinuxToys or Nix at post-install time.
+- **Rollbacks:** there is no Btrfs snapshot stack. System rollbacks use rpm-ostree deployments, user packages use Nix generations/`nix profile rollback`, Flatpak uses commit history, and Snap uses revisions.
+
+### 4.6 Credential and desktop security integration
+
+- **GNOME Keyring:** the packaged systemd user units stay disabled. `pam_gnome_keyring` starts `gnome-keyring-daemon --daemonize --login` during the greetd PAM session, unlocks the login keyring and leaves `GNOME_KEYRING_CONTROL` in the session environment. When an app first touches `org.freedesktop.secrets`, D-Bus activation runs `gnome-keyring-daemon --start --foreground --components=secrets`, which discovers the PAM-started daemon through the control socket and claims the name in the same process that holds the unlocked keyring. `gcr3` provides `gcr-prompter` for prompts that genuinely need one; `seahorse` is the management UI.
+- **GnuPG:** `dotfiles/gnupg/common.conf` ships `#use-keyboxd`, so gpg keeps the classic `pubring.kbx`. `/etc/skel/.gnupg/common.conf` covers new users, and `gregos-gnupg-config-seed.service` installs the file or comments out an active `use-keyboxd` line in root's and every real user's existing home on each boot. This keeps distroboxes sharing `$HOME` able to verify signatures.
+- **SELinux:** Bazzite runs SELinux in enforcing mode. The snap packages (`snapd-selinux`) and the Nix socket handling above are the image-specific adaptations; do not assume a permissive host.
+
+### 4.7 Kernel arguments and zswap
+
+The image ships three bootc `kargs.d` drop-ins (plus `40-gregos-nova-gsp.toml` on `gregos-nova`):
+
+| File | Arguments |
+|---|---|
+| `10-gregos-eac2.toml` | `lockdown=integrity`, `sysctl.kernel.kexec_load_disabled=1`, `intel_iommu=on`, `amd_iommu=on` — EasyAntiCheat 2 for Linux baseline. |
+| `20-gregos-zswap.toml` | `zswap.enabled=1`, `zswap.shrinker_enabled=1`, `zswap.compressor=zstd`, `zswap.max_pool_percent=25`, `zswap.zpool=zsmalloc`. |
+| `30-gregos-gaming.toml` | x86_64 only: `split_lock_detect=off`, `clearcpuid=umip` — reduces Proton/Wine stutter and anti-tamper penalties. |
+| `40-gregos-nova-gsp.toml` | `nouveau.config=NvGspRm=1`, generated by `build.sh` only for `gregos-nova`. |
+
+zswap replaces Bazzite's zram-generator. The kernel arguments configure it when bootc creates the deployment; `gregos-zswap-setup.service` mirrors any parameter not already present on the kernel command line into `/sys/kernel/zswap` early at boot. No swap device ships, so users provide their own swap file or partition; zswap compresses in front of it.
+
+## 5. Module map
+
+### 5.1 Build, packaging and CI
+
+| File | Role |
+|---|---|
+| `Containerfile` | Builds the bootc image: `ctx` stage, `BASE_IMAGE`/`IMAGE_VARIANT` args, `build.sh` invocation with cache mounts and the GitHub token secret, final `bootc container lint`. |
+| `build_files/build.sh` | The complete image mutation script: package transactions, removals, fetched releases, `system_files` application, runtime wiring, variant configuration and build-time drift assertions. |
+| `build_files/nix-host-graphics.sh` | Host GPU/compute bundle builder for Nix; see §3.4. |
+| `build_files/ghcurl` | Token-aware GitHub API/download helper. |
+| `Justfile` | Build/rechunk/tag/VM/lint/format recipes; also used by CI. |
+| `image-template.env` | `IMAGE_NAME`, `REPO_ORGANIZATION`, `IMAGE_DESC`, `IMAGE_KEYWORDS`, `IMAGE_LOGO_URL`, `DEFAULT_TAG`, `BIB_IMAGE`. |
+| `.github/workflows/build.yml` | Four-variant build, rechunk, tag, GHCR push and cosign signing. |
+| `.github/workflows/build-disk.yml` | bootc-image-builder qcow2/ISO media and optional S3 upload. |
+| `disk_config/disk.toml`, `disk_config/iso-*.toml` | bootc-image-builder filesystem and Anaconda kickstart configuration. |
+| `artifacthub-repo.yml`, `cosign.pub` | ArtifactHub metadata and the image-signing public key. |
+
+### 5.2 System units and boot-time helpers
+
+| File | Role |
+|---|---|
+| `system_files/usr/lib/systemd/system/nix.mount` | Bind-mounts `/var/home/nix` at `/nix`; requires `var-home-nix.service`. |
+| `system_files/usr/lib/systemd/system/var-home-nix.service` | Creates the persistent store backing directory before `nix.mount`. |
+| `system_files/usr/lib/systemd/system/gregos-nix-store.service` | Runs `/usr/libexec/gregos/nix-store` before the daemon; initialises the store and cleans legacy Determinate state. |
+| `system_files/usr/lib/systemd/system/gregos-nix-graphics.service` | Runs `/usr/libexec/gregos/nix-graphics` before the display manager; bind-mounts both host graphics bundles read-only. |
+| `system_files/usr/lib/systemd/system/gregos-zswap-setup.service` | Mirrors zswap arguments to `/sys/kernel/zswap` when the kernel command line does not set them. |
+| `system_files/usr/lib/systemd/system/gregos-niri-config-seed.service` | Seeds/migrates niri and Noctalia defaults into existing homes before login. |
+| `system_files/usr/lib/systemd/system/gregos-gnupg-config-seed.service` | Keeps keyboxd disabled in root's and users' GnuPG homes. |
+| `system_files/usr/lib/systemd/system/gregos-noctalia-greeter-setup.service` | Grants the greeter device groups and initialises Noctalia Greeter state; pulled in by the greetd drop-in. |
+| `system_files/usr/lib/systemd/system/greetd.service.d/gregos-noctalia-greeter.conf` | Makes greetd wait for `gregos-noctalia-greeter-setup.service` before starting the greeter. |
+| `system_files/usr/lib/systemd/system/var-lib-snapd-snap.mount`, `var-snap.mount` | Self-bind mounts with shared propagation for snapd refreshes and parallel classic snaps. |
+| `system_files/usr/lib/systemd/user/gregos-clamshell.service` | Per-user lid/clamshell/critical-battery daemon under a logind lid inhibitor. |
+| `system_files/usr/lib/systemd/user/niri.service.d/10-gregos-clamshell.conf` | Starts the clamshell service with every niri session, including stale user configs. |
+| `system_files/usr/lib/systemd/system-sleep/50-gregos-sleep-state` | Chooses `s2idle`/`deep` from AC/battery state before every suspend. |
+| `system_files/usr/libexec/gregos/nix-store` | Store initialisation, runtime dirs and legacy Determinate cleanup. |
+| `system_files/usr/libexec/gregos/nix-graphics` | Validates the bundle manifests, removes legacy graphics environment exports, and bind-mounts `/run/opengl-driver{,-32}`. |
+| `system_files/usr/libexec/gregos/clamshell` | Python state machine for lid, clamshell, sleep and critical-battery policy. |
+| `system_files/usr/libexec/gregos/niri-display-setup` | Generates the native-resolution niri display include. |
+| `system_files/usr/libexec/gregos/niri-config-seed` | Installs missing defaults and migrates untouched old niri configs. |
+| `system_files/usr/libexec/gregos/gnupg-config-seed` | Enforces keyboxd-disabled `common.conf` in existing homes. |
+| `system_files/usr/libexec/gregos/home-manager-setup` | Seeds the per-user Home Manager flake/home.nix with user, HOME, ref and Nix system. |
+| `system_files/usr/libexec/gregos/noctalia-greeter-render` | greetd wrapper: auto renderer first, pixman fallback; debugging environment overrides. |
+| `system_files/usr/libexec/gregos/noctalia-greeter-setup` | Repairs greeter group membership and initialises `/var/lib/noctalia-greeter`. |
+| `system_files/usr/libexec/gregos/zswap-setup` | Writes unset zswap parameters to sysfs. |
+
+### 5.3 System configuration files
+
+| File | Role |
+|---|---|
+| `system_files/usr/lib/bootc/kargs.d/10-gregos-eac2.toml` | EAC2 kernel baseline (lockdown, kexec, IOMMU). |
+| `system_files/usr/lib/bootc/kargs.d/20-gregos-zswap.toml` | zswap kernel arguments. |
+| `system_files/usr/lib/bootc/kargs.d/30-gregos-gaming.toml` | x86_64 gaming CPU/kernel tweaks. |
+| `system_files/usr/lib/environment.d/10-gregos-im.conf` | `GTK_IM_MODULE=simple` / `QT_IM_MODULE=compose` for systemd/D-Bus-activated apps. |
+| `system_files/usr/lib/environment.d/10-gregos-nix.conf` | Fedora CA bundle and `NIXPKGS_ALLOW_UNFREE` for systemd user services. |
+| `system_files/usr/lib/sysctl.d/99-mtuprobe.conf` | RFC 4821 TCP path-MTU probing. |
+| `system_files/usr/lib/sysusers.d/gregos-niri.conf` | Creates the `greeter` account and adds `video`, `input`, `render`. |
+| `system_files/usr/lib/tmpfiles.d/gregos-snapd.conf` | Recreates snapd's `/var` tree every boot. |
+| `system_files/usr/lib/tmpfiles.d/gregos-nix.conf` | Guarantees `/var/home/nix` and `/var/empty`. |
+| `system_files/usr/lib/tmpfiles.d/gregos-noctalia-greeter.conf` | Guarantees the greeter's state and HOME directories. |
+| `system_files/usr/lib/udev/rules.d/99-gregos-nix-compute.rules` | `uaccess` ACLs for DRM, KFD and NVIDIA devices. |
+| `system_files/etc/nix/nix.custom.conf` | Trusted users, auto-optimise-store and the nix-community cache. |
+| `system_files/etc/systemd/logind.conf.d/10-gregos-lid.conf` | Fallback lid behavior outside the niri session. |
+| `system_files/etc/systemd/logind.conf.d/10-gregos-power-button.conf` | Ignore short power presses, power off on long press. |
+| `system_files/etc/UPower/UPower.conf.d/10-gregos-critical-battery.conf` | 6% warning / 3% clean poweroff fallback. |
+| `system_files/etc/flatpak/overrides/global` | XKB compose variables inside every Flatpak. |
+| `system_files/etc/flatpak/remotes.d/flatpark.flatpakrepo` | Pre-enables the FlatPark Flatpak remote. |
+| `system_files/usr/share/niri/defaults/config.kdl` | Per-user wrapper that includes `/etc/niri/config.kdl`. |
+| `system_files/usr/share/gregos/home-manager/{flake.nix,home.nix,ref}` | Home Manager templates and tracked branch. |
+| `system_files/usr/share/gregos/snap/README` | Explains the baked `/snap` symlink and why it cannot live in `tmpfiles.d`. |
+
+### 5.4 Desktop defaults
+
+| File | Role |
+|---|---|
+| `dotfiles/niri/config.kdl` | Canonical compositor config: keybinds, input, layout, environment, window/layer rules and the startup sequence. |
+| `dotfiles/niri/noctalia.kdl` | Theme include placeholder; stays empty so Niri uses stock colors until the user picks a Noctalia theme. |
+| `dotfiles/noctalia/10-gregos-defaults.toml` | Enables Noctalia's polkit agent. |
+| `dotfiles/noctalia/11-gregos-shell-defaults.toml` | Reference top bar, floating dock and idle timers. |
+| `dotfiles/noctalia/15-gregos-session-actions.toml` | Logout/reboot/shutdown wired through `niri-resume` with fallbacks. |
+| `dotfiles/gnupg/common.conf` | Keyboxd disabled. |
+
+### 5.5 Runtime helper responsibilities and functions
+
+- `clamshell` exposes `lid_closed()`, `parse_lid_state()`, `has_lid_switch()`, `on_battery()`, `battery_capacity()`, `external_monitor_connected()`, `niri_outputs()`, `disable_internal_outputs()`, `enable_internal_outputs()`, `desired_mode()`, `sleep_now()`, `emergency_shutdown()`, `handle_critical_battery()` and the `run()` loop. It is deliberately testable with redirected sysfs globs; `build.sh` compiles it and runs both the sleep-state and lid/battery harnesses.
+- `nix-graphics` exposes `cleanup_legacy_environment()` and `mount_bundle()`, validates every entry in `libs.list`, unmounts a previous run and makes the bind mounts read-only.
+- `nix-store` removes only `/usr/local/bin` links that point into `/nix`, drops the legacy Determinate default profile when it is the seeded one, creates the runtime directories and calls `nix-store --init`.
+- `niri-config-seed` treats `/home/*` with UID ≥ 1000 as real users, preserves user-edited files, and only replaces the old full config when both it and its Noctalia include match the shipped versions.
+- `niri-display-setup` exposes `niri_outputs()`, `native_best_mode()`, `user_declared_outputs()`, `render()` and `main()`; it skips outputs the user declared in any other `*.kdl` file and rewrites its generated include only when the content changes.
+- `noctalia-greeter-render` honours `GREGOS_GREETER_RENDERER`, `GREGOS_GREETER_RENDERER_FB`, `GREGOS_GREETER_MAX_ATTEMPTS`, `GREGOS_GREETER_GRACE_SECS` and `NOCTALIA_GREETER_SESSION_BIN`.
+- `home-manager-setup` maps `uname -m` to a Nix system string and accepts `GREGOS_NIX_SYSTEM` as an override; it never rewrites an existing `flake.nix`/`home.nix`.
+- `zswap-setup` exposes `set_param()` and writes only parameters that `/proc/cmdline` does not already set.
+
+## 6. Change placement map
+
+| Change | Where it goes |
+|---|---|
+| Add/remove a package or remove a base-image feature | `build_files/build.sh`, with a `rpm -q` guard and a post-change assertion. |
+| Add a system daemon, unit, drop-in, tmpfiles/sysusers entry, udev rule or karg | `system_files/` mirroring `/`; enable it in `build.sh` and verify it. |
+| Change niri keybinds/layout/startup or Noctalia defaults | `dotfiles/niri` or `dotfiles/noctalia`, then keep the build-time copy/validation and the seed service in sync. |
+| Change Home Manager templates or Nix configuration | `system_files/usr/share/gregos/home-manager/` or `system_files/etc/nix/nix.custom.conf`. |
+| Add or change a published GPU variant | `Containerfile`, `Justfile`, `.github/workflows/build.yml`, `build_files/build.sh`, and the README variant table. |
+| Change the Nix graphics bundle contents | `build_files/nix-host-graphics.sh`, then update the verification blocks in `build.sh` if the required files change. |
+| Change VM/ISO media | `disk_config/` and `.github/workflows/build-disk.yml`. |
+| Change image metadata or release tags | `image-template.env`, `Justfile` tag recipes and `.github/workflows/build.yml`. |
+| Change agent guidance | `.ai/AGENTS.md`; update this document for any structural change. |
+| Change user-facing behavior or limits | `README.md`, plus the code path that implements it. |
+
+## 7. Repository invariants
+
+1. **One build entrypoint.** `Containerfile` only orchestrates; `build.sh` owns every image modification. This keeps the removal/installation order, the SELinux-sensitive units and the drift assertions in one place.
+2. **The base image may drift.** Every package removal uses `rpm -q` guards, and every critical integration has an assertion that fails the build if a base update changes it. A new integration should follow the same pattern.
+3. **`/usr` is immutable at runtime.** Persistent data belongs in `/var`; `tmpfiles.d` recreates directories; systemd units only bridge the two.
+4. **Host drivers for Nix.** The Nix store and its applications use the host GPU stack at `/run/opengl-driver{,-32}`; the host environment is never pointed at the bundles.
+5. **No proprietary NVIDIA in `gregos-nova`.** The build rejects proprietary packages and `libnvidia-*` libraries in either bundle, and keeps `nouveau.config=NvGspRm=1`.
+6. **The session is niri + Noctalia.** KDE Plasma/GNOME, their login managers and their desktop-specific apps are removed; only selected cross-desktop apps (Nautilus, keyring, Disks, Showtime, KDE Connect, etc.) remain.
+7. **User configuration wins.** Seed only missing files, migrate only byte-identical old defaults, and never overwrite a user's niri/Noctalia/Home Manager/GnuPG files.
+8. **Security-sensitive integrations are explicit.** The PAM-owned keyring, the render-wrapper greeter, the SELinux-safe Nix socket handling and the snap mount layout are intentional; do not simplify them back to the upstream defaults without verifying the original failure mode.
