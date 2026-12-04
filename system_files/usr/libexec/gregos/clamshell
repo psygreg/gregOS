@@ -113,11 +113,26 @@ def has_lid_switch():
     return has_battery() and upower_bool("LidIsClosed") is not None
 
 
+def parse_lid_state(raw):
+    """Return "open"/"closed" from a lid state file line, or None.
+
+    The kernel's ACPI button file contains "state:      closed"; a few
+    machines expose only the bare value. Compare the value after the colon,
+    never the whole line (doing so makes every lid look open).
+    """
+    if raw is None:
+        return None
+    value = raw.rsplit(":", 1)[-1].strip().lower()
+    if value in ("open", "closed"):
+        return value
+    return None
+
+
 def lid_closed():
-    states = [read_text(path) for path in lid_state_paths()]
+    states = [parse_lid_state(read_text(path)) for path in lid_state_paths()]
     states = [state for state in states if state is not None]
     if states:
-        return any(state == "closed" for state in states)
+        return "closed" in states
 
     # Fallback for machines without the ACPI button interface: UPower reads
     # the same lid switch through the input layer.
@@ -205,8 +220,11 @@ def battery_capacity():
             continue
         # Laptop/UPS batteries report scope "System"; peripheral batteries
         # (a wireless mouse, a headset) report "Device" and must never drive
-        # the machine's emergency threshold.
-        if read_text(os.path.join(supply, "scope")) != "System":
+        # the machine's emergency threshold. Some kernels do not expose scope
+        # for ACPI batteries at all; treat a missing scope as a system battery
+        # (the same rule on_battery() uses) so those laptops keep the path.
+        scope = read_text(os.path.join(supply, "scope"))
+        if scope is not None and scope != "System":
             continue
         capacity = read_text(os.path.join(supply, "capacity"))
         if capacity is None:

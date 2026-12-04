@@ -1468,6 +1468,52 @@ if [[ "$(cat "${sleep_state_test}/mem_sleep")" != "deep" ]]; then
     exit 1
 fi
 
+# The ACPI lid file contains "state:      closed", not the bare word. Parsing
+# the whole line as the state made every lid look open, so the daemon never
+# suspended on a lid close while it held logind's handle-lid-switch inhibitor.
+# Exercise lid_closed() against a throwaway ACPI tree in both states.
+mkdir -p "${sleep_state_test}/lid/LID"
+printf 'state:      closed\n' > "${sleep_state_test}/lid/LID/state"
+if ! PYTHONDONTWRITEBYTECODE=1 python3 - /usr/libexec/gregos/clamshell "${sleep_state_test}/lid" <<'PY'
+import importlib.machinery
+import importlib.util
+import sys
+from pathlib import Path
+
+loader = importlib.machinery.SourceFileLoader("gregos_clamshell", sys.argv[1])
+spec = importlib.util.spec_from_loader(loader.name, loader)
+module = importlib.util.module_from_spec(spec)
+loader.exec_module(module)
+module.LID_STATE_GLOB = str(Path(sys.argv[2]) / "*" / "state")
+if module.lid_closed() is not True:
+    raise SystemExit("the ACPI 'state: closed' lid file was not read as closed")
+Path(sys.argv[2], "LID", "state").write_text("state:      open\n")
+if module.lid_closed() is not False:
+    raise SystemExit("the ACPI 'state: open' lid file was not read as open")
+
+# ACPI batteries may not expose a scope file. They are still system batteries
+# and must drive the emergency threshold; only an explicit "Device" (a mouse
+# or headset battery) is excluded.
+supplies = Path(sys.argv[2]) / "power_supply"
+for name, capacity, scope in (
+    ("BAT0", "37", None),
+    ("hidpp_battery_0", "5", "Device"),
+):
+    supply = supplies / name
+    supply.mkdir(parents=True, exist_ok=True)
+    (supply / "type").write_text("Battery\n")
+    (supply / "capacity").write_text(capacity + "\n")
+    if scope is not None:
+        (supply / "scope").write_text(scope + "\n")
+module.POWER_SUPPLY_GLOB = str(supplies / "*")
+if module.battery_capacity() != 37:
+    raise SystemExit("the battery capacity ignored a system battery without a scope file")
+PY
+then
+    echo "the clamshell daemon misreads the ACPI lid or battery state" >&2
+    exit 1
+fi
+
 ### GnuPG: keep keyboxd disabled
 ##
 ## gpg 2.4.1+ writes an active "use-keyboxd" into ~/.gnupg/common.conf the first
