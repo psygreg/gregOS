@@ -108,7 +108,9 @@ environment with a tiling-compositor setup:
 Configuration lives in `dotfiles/`. The Niri files are installed under `/etc/niri/`; the package's
 `/usr/share/niri/defaults/config.kdl` becomes a small wrapper that includes the system config. The
 wrapper is copied into `/etc/skel` for new accounts and seeded into existing homes by the boot service.
-Noctalia's TOML defaults are seeded only when a user has no existing copy.
+Noctalia's TOML defaults are seeded file by file, only when a user has no existing copy of
+that file; later additions ship as new files (such as the bar/dock/idle defaults) so existing
+homes receive them too.
 
 `/etc/skel/.config/` covers new accounts. `gregos-niri-config-seed.service` handles existing homes on rebase:
 it adds missing defaults and migrates the old Niri config only when both it and its Noctalia include still
@@ -119,7 +121,8 @@ match the shipped files, leaving user edits untouched.
 - The `dotfiles/niri/config.kdl` contains the recommended niri settings from the
   [Noctalia niri guide](https://docs.noctalia.dev/noctalia/compositor-settings/niri/): rounded corners,
   Noctalia IPC keybinds (`Mod+Space` launcher, `Mod+P` control center, `Mod+Comma` settings, `Alt+Tab`
-  window switcher), volume/brightness keys, screenshot binds, and the `noctalia-backdrop` layer rule.
+  window switcher), volume/brightness keys, screenshot binds, the `noctalia-backdrop` layer rule, and
+  tap-to-click on touchpads.
 - **Displays are detected at login.** `gregos-niri-display-setup` (started by `spawn-at-startup`) asks niri for
   each output's modes and sets it to its native resolution at the highest refresh rate it supports, so a 144 Hz
   monitor runs at 144 Hz without any configuration. Every connected output is handled this way, so multi-monitor
@@ -165,8 +168,10 @@ match the shipped files, leaving user edits untouched.
   apply). The cursor theme is Adwaita (`adwaita-cursor-theme`), since the DMZ cursor themes referenced in
   earlier iterations are no longer packaged in Fedora.
 - The greeter remembers the last session and user picked; niri is the default session. Noctalia's settings
-  app (`Mod+Comma`) manages the shell, and its polkit agent is pre-enabled via
-  `~/.config/noctalia/10-gregos-defaults.toml`.
+  app (`Mod+Comma`) manages the shell, and the shipped TOML defaults in `~/.config/noctalia/` enable the
+  polkit agent and set up the reference top bar (media in the center, compact network/brightness labels,
+  graphical battery), a dock without reserved screen space, and idle actions that lock after 7 minutes,
+  turn the screen off after 8, and lock + suspend after 15. All of them can be changed in Settings.
 - **Dead keys (compose/accented characters) work consistently in all apps** (GTK2/3/4 and Qt) with layouts
   like `us-intl`, through **XKB**: niri owns the keyboard layout and the toolkits compose dead keys and
   Compose sequences from it. Since GTK 4.20 (GNOME 49+), GTK no longer falls back to its built-in handling
@@ -339,10 +344,10 @@ laptops do not wake on unplug. If that drain matters more than resume speed, opt
 battery, or unplugging AC while the system is awake, does take the battery-preserving path
 immediately.
 
-Noctalia's idle actions call a plain suspend. The shipped Noctalia config leaves its stock
-"Lock & Suspend" idle behavior disabled, so idle sleep happens only if it is enabled in the
-settings. When it is, the sleep-state hook makes it `s2idle` on AC and `deep` on battery. Idle
-suspend does not automatically become hibernate; use a Noctalia custom idle command that runs
+Noctalia's idle timers are enabled by default: lock after 420 s, screen off after 480 s, and
+lock + suspend after 900 s. They can be changed or disabled in Noctalia's Settings. The
+sleep-state hook makes an idle suspend `s2idle` on AC and `deep` on battery. Idle suspend does
+not automatically become hibernate; use a Noctalia custom idle command that runs
 `systemctl hibernate` if that is wanted, or close the lid, which does hibernate on battery when
 available.
 

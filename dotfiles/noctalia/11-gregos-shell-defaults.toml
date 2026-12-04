@@ -1,0 +1,54 @@
+# Noctalia shell defaults shipped by gregOS (bar, dock and idle behavior).
+#
+# Separate from 10-gregos-defaults.toml so the seeder can add these to existing
+# homes: that file is only installed when missing, and an older copy already
+# exists there. GUI changes still win, because Noctalia stores them in
+# ~/.local/state/noctalia/settings.toml and loads that last.
+
+[bar.default]
+# Top bar layout from the gregOS reference desktop. The user-installed
+# phone-connect widget is deliberately not part of the image defaults.
+position = "top"
+start = [ "launcher", "wallpaper", "workspaces" ]
+center = [ "clock", "media" ]
+end = [ "tray", "notifications", "clipboard", "network", "bluetooth", "volume", "brightness", "battery", "control-center", "session" ]
+
+[widget.battery]
+display_mode = "graphic"
+
+[widget.brightness]
+show_label = false
+
+[widget.network]
+show_label = false
+
+[widget.volume]
+hide_label_when_muted = true
+
+[dock]
+# Show the dock by default, floating over the bottom of the screen instead of
+# reserving workspace space for it. Everything else stays at Noctalia's stock
+# values; users can change or disable it in Settings > Dock.
+enabled = true
+reserve_space = false
+
+[idle]
+# Default inactivity timers in seconds: lock after 7 minutes, turn the screen
+# off after 8, and lock + suspend after 15. Each behavior can be changed or
+# disabled in Settings > Idle.
+behavior_order = [ "lock", "screen-off", "lock-and-suspend" ]
+
+    [idle.behavior.lock]
+    action = "lock"
+    enabled = true
+    timeout = 420
+
+    [idle.behavior.screen-off]
+    action = "screen_off"
+    enabled = true
+    timeout = 480
+
+    [idle.behavior.lock-and-suspend]
+    action = "lock_and_suspend"
+    enabled = true
+    timeout = 900

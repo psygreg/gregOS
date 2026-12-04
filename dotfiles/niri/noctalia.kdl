@@ -1,32 +1,3 @@
-layout {
-
-    focus-ring {
-        active-color   "#4c7899"
-        inactive-color "#222222"
-        urgent-color   "#900000"
-    }
-
-    border {
-        active-color   "#4c7899"
-        inactive-color "#222222"
-        urgent-color   "#900000"
-    }
-
-
-    tab-indicator {
-        active-color   "#4c7899"
-        inactive-color "#162937"
-        urgent-color   "#900000"
-    }
-
-    insert-hint {
-        color "#4c789980"
-    }
-}
-
-recent-windows {
-    highlight {
-        active-color "#4c7899"
-        urgent-color "#900000"
-    }
-}
+// Managed by gregOS. The shipped default stays empty on purpose: Niri then
+// uses its stock colors until the user picks a theme in Noctalia, whose niri
+// template writes the active palette to this file in the user's config.

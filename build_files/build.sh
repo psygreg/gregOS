@@ -1247,6 +1247,50 @@ for noctalia_actions_file in /usr/share/gregos/noctalia/15-gregos-session-action
     done
 done
 
+# The bar, dock and idle defaults are a separate install-if-missing file so
+# existing homes receive them on rebase (10-gregos-defaults.toml is never
+# replaced). Keep the reference top-bar layout and widget settings, the idle
+# timers and the floating, non-reserving dock in both copies. The
+# phone-connect widget is user-installed and must stay out of the image.
+for noctalia_shell_file in /usr/share/gregos/noctalia/11-gregos-shell-defaults.toml \
+                           /etc/skel/.config/noctalia/11-gregos-shell-defaults.toml; do
+    if [[ ! -e "${noctalia_shell_file}" ]]; then
+        echo "Noctalia shell defaults file is missing: ${noctalia_shell_file}" >&2
+        exit 1
+    fi
+    for shell_default in 'position = "top"' \
+                         'background_opacity = 0.7' \
+                         'center = [ "clock", "media" ]' \
+                         'display_mode = "graphic"' \
+                         'show_label = false' \
+                         'hide_label_when_muted = true' \
+                         'reserve_space = false' \
+                         'timeout = 420' 'timeout = 480' 'timeout = 900'; do
+        if ! grep -qxF "${shell_default}" "${noctalia_shell_file}"; then
+            echo "'${shell_default}' is missing from ${noctalia_shell_file}" >&2
+            exit 1
+        fi
+    done
+    if grep -qF 'type = "icefish/phone-connect:bar"' "${noctalia_shell_file}"; then
+        echo "the user-installed phone-connect widget leaked into ${noctalia_shell_file}" >&2
+        exit 1
+    fi
+done
+
+# The image must not pin Niri theme colors: Noctalia's default theme applies
+# until the user picks one, and its niri template writes the colors into the
+# user's own include.
+if grep -qE 'active-color|inactive-color|urgent-color|insert-hint' /etc/niri/noctalia.kdl; then
+    echo "the shipped Niri Noctalia include still pins theme colors" >&2
+    exit 1
+fi
+
+# Tap-to-click is part of the shipped touchpad defaults.
+if ! grep -qE '^[[:space:]]*tap[[:space:]]*$' /etc/niri/config.kdl; then
+    echo "tap-to-click is missing from the shipped niri config" >&2
+    exit 1
+fi
+
 ### Laptop lid, clamshell mode, sleep states and critical battery
 ##
 ## The image ships six pieces for laptop power behavior:

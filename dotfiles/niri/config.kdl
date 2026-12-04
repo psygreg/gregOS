@@ -29,12 +29,16 @@ debug {
 
 input {
     // Flat, unaccelerated pointer tracking (consistent feel for gaming/precise
-    // mouse work). Keyboard, touchpad and other input settings are left at
-    // niri's defaults; add sections here if you need to tune them.
+    // mouse work). Tap-to-click is enabled for touchpads; keyboard and other
+    // input settings are left at niri's defaults.
 
     mouse {
         accel-profile "flat"
         accel-speed 0.0
+    }
+
+    touchpad {
+        tap
     }
 
     // niri's built-in power key handling takes a logind handle-power-key
