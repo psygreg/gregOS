@@ -212,3 +212,13 @@
 - - **Rust:** Follow Rust best practices (e.g., idiomatic usage, error handling via `Result`).
 - Always use standard LinuxToys Core Libraries functions - the `.bash` files under [p3/libs](p3/libs) - when possible and make new ones if a helper should be made reusable.
 - The "Testing Requirement", "Workflow Policy", "Repository Information Upkeep" and "Documentation" sections of @AGENTS.md should stay as they are.
+
+## 2026-12-04 16:35 — session ses_dbe1
+- Run `bash -n` while editing and `just lint` (shellcheck) / `just format` (shfmt) before finishing; do not introduce new shellcheck findings.
+- - **KDL/TOML/systemd units:** Configuration is code.
+- - **Nix:** The shipped Home Manager templates (`system_files/usr/share/gregos/home-manager/`) and `/etc/nix/nix.custom.conf` are part of the image contract.
+- Quote expansions, validate inputs, handle exit codes correctly, and keep operations idempotent: builds run against a moving base image, so an already-absent package or file must not fail the build.
+- `GTK_IM_MODULE=simple` and `QT_IM_MODULE=compose` must stay in niri's `environment`, `/usr/lib/environment.d/10-gregos-im.conf`, and `/etc/flatpak/overrides/global`.
+- Error: building at STEP "RUN --mount=type=bind,from=ctx,source=/,target=/ctx --mount=type=cache,dst=/var/cache --mount=type=cache,dst=/var/log --mount=type=secret,id=GITHUB_TOKEN --mount=type=tmpfs,dst=/tmp BASE_IMAGE="${BASE_IMAGE}" IMAGE_VARIANT="${IMAGE_VARIANT}" /ctx/build.sh": while running runtime: exit status 1
+- - **Bash:** Shell code must run on the Bash shipped by the supported Bazzite base (Bash 5.2 or newer).
+- Do not write store content beneath the image's `/nix`, and keep `nix-daemon.socket` masked because Fedora's socket unit cannot create its socket inside the SELinux-confined store.

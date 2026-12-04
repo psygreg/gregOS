@@ -1265,7 +1265,11 @@ for noctalia_shell_file in /usr/share/gregos/noctalia/11-gregos-shell-defaults.t
                          'hide_label_when_muted = true' \
                          'reserve_space = false' \
                          'timeout = 420' 'timeout = 480' 'timeout = 900'; do
-        if ! grep -qxF "${shell_default}" "${noctalia_shell_file}"; then
+        # Nested TOML tables indent their keys (the idle timeouts are under
+        # [idle.behavior.*]), so strip leading whitespace before the exact
+        # line match instead of requiring every key to start in column zero.
+        if ! sed 's/^[[:space:]]*//' "${noctalia_shell_file}" \
+            | grep -qxF "${shell_default}"; then
             echo "'${shell_default}' is missing from ${noctalia_shell_file}" >&2
             exit 1
         fi
