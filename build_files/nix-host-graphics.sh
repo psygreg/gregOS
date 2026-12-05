@@ -166,6 +166,18 @@ add_lib() {
         libnvidia-container*) return 0 ;;
     esac
 
+    # The VA-API/VDPAU *loaders* are not drivers. nixpkgs builds its libva and
+    # libvdpau to search the NixOS driver paths in this bundle; a host loader
+    # with the same SONAME shadows that copy through addDriverRunpath's
+    # /run/opengl-driver/lib entry and then looks in Fedora's own driver
+    # directories. Those host drivers cannot resolve host-only dependencies
+    # (for example iHD's libigdgmm) through the Nix loader, so hardware
+    # encoding silently disappears. Ship the drivers only and let the Nix
+    # application's closure provide the loaders.
+    case "${base}" in
+        libva.so*|libva-*.so*|libvdpau.so*|libvdpau_*.so*) return 0 ;;
+    esac
+
     if [[ -n "${added[${rel}]:-}" ]]; then
         return 0
     fi
@@ -204,13 +216,14 @@ add_glob() {
 }
 
 for lib_dir in "${lib_dirs[@]}"; do
-    # Mesa/OpenGL/EGL/Vulkan/VA-API/VDPAU. The glvnd loaders themselves are
-    # intentionally not copied: Nix applications must keep their own libGL/
-    # libEGL/libvulkan from the Nix store. Only the vendor and DRI plugins use
-    # this path.
+    # Mesa/OpenGL/EGL/GLES and Vulkan vendor libraries. The glvnd and Vulkan
+    # loaders themselves are intentionally not copied: Nix applications must
+    # keep their own libGL/libEGL/libvulkan from the Nix store. Only the vendor
+    # and DRI plugins use this path. VA-API/VDPAU loaders are likewise left to
+    # the Nix closure; the drivers under lib/dri and lib/vdpau are copied below.
     add_glob "${lib_dir}" lib \
         'libGLX_*.so*' 'libEGL_*.so*' 'libGLESv1_CM_*.so*' 'libGLESv2_*.so*' \
-        'libglapi.so*' 'libvulkan_*.so*' 'libva*.so*' 'libvdpau*.so*'
+        'libglapi.so*' 'libvulkan_*.so*'
     # Layers whose manifest uses a relative library_path (VkLayer_MESA_device_select)
     # are resolved through the Nix Vulkan loader's RUNPATH, so their libraries
     # must be here even though the manifests themselves stay in /usr/share.
@@ -356,6 +369,10 @@ done
 # a second glibc into a Nix process.
 core_lib_re='^(libc|libm|libpthread|libdl|librt|libutil|libresolv|libanl|libnsl|libmvec|libnss_|ld-linux).*\.so'
 loader_lib_re='^(libGL|libEGL|libGLESv1_CM|libGLESv2|libGLX|libGLdispatch|libOpenCL|libvulkan)\.so'
+# The VA-API/VDPAU loaders come from the Nix application's closure. Pulling a
+# host loader in as a driver dependency would shadow that copy and reintroduce
+# the host driver-path problem add_lib() filters out.
+nix_loader_lib_re='^lib(va|vdpau)[._-]'
 
 queue=("${libs[@]}")
 while ((${#queue[@]})); do
@@ -365,7 +382,8 @@ while ((${#queue[@]})); do
 
     while IFS= read -r needed; do
         [[ -n "${needed}" ]] || continue
-        if [[ "${needed}" =~ ${core_lib_re} || "${needed}" =~ ${loader_lib_re} ]]; then
+        if [[ "${needed}" =~ ${core_lib_re} || "${needed}" =~ ${loader_lib_re} \
+            || "${needed}" =~ ${nix_loader_lib_re} ]]; then
             continue
         fi
 
@@ -415,6 +433,14 @@ fi
 # files outside /run means the OCI chunker never sees the
 # symlink-plus-SELinux-xattr pattern it corrupts.
 printf '%s\n' "${libs[@]}" | sort -u > "${bundle}/libs.list"
+
+# The loaders must stay out even if a future glob or DT_NEEDED chain adds one
+# back: only the Nix-provided libva/libvdpau know to look under this tree.
+if grep -qE '^lib/(libva|libvdpau)[.-]' "${bundle}/libs.list"; then
+    echo "host VA-API/VDPAU loaders leaked into the ${bits}-bit graphics bundle:" >&2
+    grep -E '^lib/(libva|libvdpau)[.-]' "${bundle}/libs.list" >&2
+    exit 1
+fi
 
 # Nix clients find this tree through the paths baked into their RUNPATH and
 # loaders (addDriverRunpath), so no host-wide environment variables are written.

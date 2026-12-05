@@ -795,12 +795,23 @@ Each bundle:
   which Nix's `libgbm` loads from `/run/opengl-driver/lib/gbm`), Vulkan ICDs, VA-API/VDPAU drivers,
   NVIDIA userspace libraries (or Mesa NVK on `gregos-nova`), CUDA interfaces (`libcuda`, NVML,
   NVDEC/NVENC, OptiX), and whichever ROCm/HSA/HIP, Level Zero and OpenCL vendor libraries the base
-  image provides for that architecture;
+  image provides for that architecture. The VA-API/VDPAU *loaders* (`libva.so`, `libvdpau.so`) are
+  deliberately not copied: the Nix application's own copies are patched by nixpkgs to look under
+  `/run/opengl-driver{,-32}`, and a host loader here would shadow them through `addDriverRunpath` and
+  search Fedora's driver directories instead;
 - copies their complete ELF dependency closure, excluding glibc itself, and patches every copied ELF
   with an RPATH pointing at the matching runtime bundle;
 - rewrites Vulkan ICD, EGL vendor, EGL external-platform and OpenCL descriptors to the runtime paths;
-- fails the build if a required `DT_NEEDED` library is missing, or if a host driver needs a newer
-  `GLIBC_2.x` symbol version than the image provides.
+- fails the build if a required `DT_NEEDED` library is missing, if a host driver needs a newer
+  `GLIBC_2.x` symbol version than the image provides, or if a VA-API/VDPAU loader leaks into the
+  manifest.
+
+Keeping the host loaders out is what makes hardware encoding work in Nix applications. A Nix binary
+searches `/run/opengl-driver/lib` before its own store paths; if the bundle provided the host
+`libva.so`, that loader would look for drivers in Fedora's `/usr/lib64/dri` and fail to resolve
+host-only dependencies such as `libigdgmm.so.12` through the Nix loader. With only the drivers in the
+bundle, the Nix `libva`/`libvdpau` from the application's closure search the bundle directly and load
+the Intel/AMD/NVIDIA driver with its patched RPATH.
 
 The build is vendor-agnostic: Mesa/AMD/Intel libraries, NVIDIA's userspace libraries and (on
 `gregos-nova`) Mesa NVK are selected by what the host provides. Proprietary NVIDIA images install the

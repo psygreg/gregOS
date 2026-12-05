@@ -2523,6 +2523,23 @@ if [[ ! -s /usr/lib/gregos/nix-graphics/libs.list ]]; then
     exit 1
 fi
 
+# The bundle carries the VA-API/VDPAU drivers, never the host loaders. Nix's
+# libva/libvdpau are patched to search /run/opengl-driver{,-32}/lib/{dri,vdpau};
+# a host loader bundled here shadows the Nix copy through addDriverRunpath and
+# searches Fedora's driver directory, where its dependencies (such as iHD's
+# libigdgmm) are invisible to the Nix loader. That silently disables hardware
+# encoding in OBS, GStreamer and FFmpeg.
+for graphics_manifest in \
+    /usr/lib/gregos/nix-graphics/libs.list \
+    /usr/lib/gregos/nix-graphics-32/libs.list; do
+    [[ -s "${graphics_manifest}" ]] || continue
+    if grep -qE '^lib/(libva|libvdpau)[.-]' "${graphics_manifest}"; then
+        echo "${graphics_manifest} contains a host VA-API/VDPAU loader" >&2
+        grep -E '^lib/(libva|libvdpau)[.-]' "${graphics_manifest}" >&2
+        exit 1
+    fi
+done
+
 if [[ ! -x /usr/libexec/gregos/nix-graphics ]]; then
     echo "the host graphics service script is missing" >&2
     exit 1

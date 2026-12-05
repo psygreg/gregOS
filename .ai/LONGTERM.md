@@ -26,3 +26,7 @@
 - The disposable-container test passed against the real Fedora 45 KDE Connect stack, including idempotence and both negative assertions.
 - Let me implement the cleanup: keep the KDE Connect dependency chain, remove the genuinely unowned Plasma/Kinoite leftovers and the KDE Secret Service activation, with build-time assertions.
 - Now let me update the architecture docs and README to record the finding.
+
+## 2026-12-05 10:48 — session ses_dba3
+- 709/Partial info: NV12 texture support enabled info: P010 texture support not available info: Audio monitoring device: name: Padrão id: default libDeckLinkAPI.so: não é possível abrir arquivo compartilhado: Arquivo ou diretório inexistente warning: A DeckLink iterator could not be created.
+- OBS Studio, installed through both Nix or Flatpak, seems to have its VAAPI encoding backend broken at this time.
