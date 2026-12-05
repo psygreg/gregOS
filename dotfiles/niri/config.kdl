@@ -18,8 +18,9 @@ window-rule {
 }
 
 // Per-display settings (native resolution at the highest refresh rate),
-// generated at session start by gregos-niri-display-setup. Optional: niri
-// starts normally until the file exists.
+// generated at session start and refreshed when displays are connected or
+// disconnected by gregos-niri-display-setup. Optional: niri starts normally
+// until the file exists.
 include optional=true "~/.config/niri/gregos-display.kdl"
 
 debug {

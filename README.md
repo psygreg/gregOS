@@ -137,12 +137,14 @@ match the shipped files, leaving user edits untouched.
   Noctalia IPC keybinds (`Mod+Space` launcher, `Mod+P` control center, `Mod+Comma` settings, `Alt+Tab`
   window switcher), volume/brightness keys, screenshot binds, the `noctalia-backdrop` layer rule, and
   tap-to-click on touchpads.
-- **Displays are detected at login.** `gregos-niri-display-setup` (started by `spawn-at-startup`) asks niri for
-  each output's modes and sets it to its native resolution at the highest refresh rate it supports, so a 144 Hz
-  monitor runs at 144 Hz without any configuration. Every connected output is handled this way, so multi-monitor
-  setups work too. The result is written to `~/.config/niri/gregos-display.kdl`, which is regenerated on every
-  login and only rewritten when it changes. To override a display, declare `output "NAME" { mode "WIDTHxHEIGHT@REFRESH"; }`
-  in your `~/.config/niri/config.kdl`; the setup script leaves that output alone.
+- **Displays are detected at login and on hotplug.** `gregos-niri-display-setup` (started by `spawn-at-startup`)
+  asks niri for each output's modes and sets it to its native resolution at the highest refresh rate it supports,
+  so a 144 Hz monitor runs at 144 Hz without any configuration. It keeps watching the attached outputs for the
+  rest of the session, so connecting or disconnecting a monitor updates the configuration within a couple of
+  seconds. Every connected output is handled this way, so multi-monitor setups work too. The result is written to
+  `~/.config/niri/gregos-display.kdl`, which is regenerated on every login and display change and only rewritten
+  when it changes. To override a display, declare `output "NAME" { mode "WIDTHxHEIGHT@REFRESH"; }` in your
+  `~/.config/niri/config.kdl`; the setup script leaves that output alone.
 - The Noctalia settings window opens floating at a proportion of the screen it appears on (1080x920 on a
   2560x1440 display), so it is correctly sized at any resolution and on any display of a multi-monitor setup.
   To change its size, add a `window-rule` below the `include` line in your `config.kdl`.
