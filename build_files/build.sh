@@ -1502,6 +1502,14 @@ if ! grep -qF 'disable-power-key-handling' /etc/niri/config.kdl; then
     exit 1
 fi
 
+# Direct scanout makes some fullscreen games clamp their frame rate to the
+# monitor's refresh rate. The shipped config disables it; keep it that way so
+# the gaming workaround does not disappear with a config edit.
+if ! grep -qF 'disable-direct-scanout' /etc/niri/config.kdl; then
+    echo "disable-direct-scanout is missing from the shipped niri config" >&2
+    exit 1
+fi
+
 # Dead keys have to keep working without an input-method daemon: niri's
 # environment must point GTK and Qt at their built-in XKB compose contexts,
 # and the old iBus autostart (or an XMODIFIERS pointing at a daemon that no

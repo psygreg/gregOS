@@ -30,3 +30,13 @@
 ## 2026-12-05 10:48 — session ses_dba3
 - 709/Partial info: NV12 texture support enabled info: P010 texture support not available info: Audio monitoring device: name: Padrão id: default libDeckLinkAPI.so: não é possível abrir arquivo compartilhado: Arquivo ou diretório inexistente warning: A DeckLink iterator could not be created.
 - OBS Studio, installed through both Nix or Flatpak, seems to have its VAAPI encoding backend broken at this time.
+
+## 2026-12-05 22:52 — session ses_db79
+- debug { disable-direct-scanout } I'll start by reading the project guidance and locating the niri configuration.
+
+## 2026-12-05 22:53 — session ses_db79
+- Let me check the Justfile lint/format recipes and the README desktop section so the change and docs stay consistent.
+- Let me confirm the exact debug option name supported by this version.
+- Now I'll make the changes: the niri debug flag, a build-time drift assertion, and the docs.
+- The niri config is in `dotfiles/niri/config.kdl` with an existing `debug` block.
+- Let me check niri's documentation for an accurate rationale comment, and scan related docs/assertions.

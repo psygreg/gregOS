@@ -145,6 +145,10 @@ match the shipped files, leaving user edits untouched.
   `~/.config/niri/gregos-display.kdl`, which is regenerated on every login and display change and only rewritten
   when it changes. To override a display, declare `output "NAME" { mode "WIDTHxHEIGHT@REFRESH"; }` in your
   `~/.config/niri/config.kdl`; the setup script leaves that output alone.
+- **Direct scanout is disabled** in the shipped niri config (`debug { disable-direct-scanout }`) because
+  some fullscreen games ended up capped to the monitor's refresh rate when niri scanned their buffer out
+  directly. Compositing every frame lets those games render above the panel's refresh rate, at the cost of
+  one compositor copy per presented frame.
 - The Noctalia settings window opens floating at a proportion of the screen it appears on (1080x920 on a
   2560x1440 display), so it is correctly sized at any resolution and on any display of a multi-monitor setup.
   To change its size, add a `window-rule` below the `include` line in your `config.kdl`.

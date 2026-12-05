@@ -26,6 +26,12 @@ include optional=true "~/.config/niri/gregos-display.kdl"
 debug {
   // Allows notification actions and window activation from Noctalia.
   honor-xdg-activation-with-invalid-serial
+
+  // Some fullscreen games cap themselves to the monitor's refresh rate when
+  // niri scans their buffer out directly. Keep frames composited so the game's
+  // frame rate is not tied to the display refresh; costs one compositor copy
+  // per presented frame.
+  disable-direct-scanout
 }
 
 input {
