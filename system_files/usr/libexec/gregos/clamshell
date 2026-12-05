@@ -29,6 +29,13 @@
 #                                          s2idle for the fastest resume).
 #   external display or AC unplugged      the battery-preserving action above.
 #
+# Clamshell mode does not suppress Noctalia's idle timers: an idle Lock &
+# Suspend still suspends the machine after the configured timeout, which is
+# intended. What must keep working is resume with the lid shut. The udev rule
+# 99-gregos-usb-wake.rules arms USB hubs at hotplug and the system-sleep hook
+# 55-gregos-usb-wake re-arms the keyboard/mouse chain immediately before every
+# suspend, so a key press or a mouse behind a dock can wake the machine.
+#
 # Input devices are deliberately not part of any condition: swapping or
 # unplugging a mouse or keyboard must not change the policy.
 #

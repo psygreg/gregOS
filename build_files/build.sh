@@ -477,6 +477,198 @@ dnf5 install -y \
     wlsunset \
     cava
 
+### KDE: keep only KDE Connect's hard dependency chain
+##
+## KDE Connect is the only KDE application this image ships on purpose. Its
+## Fedora RPM hard-requires kde-cli-tools (the kde-open/KIO helpers), and that
+## package hard-requires libkworkspace6, which in turn hard-requires
+## plasma-workspace-common. Separately, the KF6 QQC2 style/KIO stack requires
+## kf6-kiconthemes, which links libKF6BreezeIcons.so.6, and kf6-breeze-icons
+## hard-requires breeze-icon-theme. Those packages are legitimate transitive
+## dependencies, not Plasma leftovers:
+##
+##   kde-connect -> kde-cli-tools -> libkworkspace6 -> plasma-workspace-common
+##   kde-connect -> ... -> kf6-kiconthemes -> kf6-breeze-icons -> breeze-icon-theme
+##
+## Do NOT add them to REMOVE_PATTERNS: the desktop cleanup above removes them
+## with Plasma, KDE Connect pulls them back in the app transaction, and removing
+## them again would break the RPM dependency graph and KDE Connect's
+## QDesktopServices/KIO paths. What is left to clean is everything Bazzite's
+## Plasma desktop left on disk WITHOUT owning it, plus the KDE credential stack
+## that kf6-kwallet (a KIO dependency) brings back.
+
+# Unowned leftovers. Each path is checked against the RPM database before it is
+# removed: if a future base update starts owning one of them, fail the build and
+# re-audit this section instead of silently deleting package data.
+kde_unowned_leftovers=(
+    # Bazzite/Kinoite plasmalogin workaround. gregOS boots through greetd, so
+    # the unit, its enable symlink, the unowned preset that enables it, the
+    # helper and the stamp file have nothing to act on.
+    /usr/libexec/fedora-kinoite-plasmalogin-workaround
+    /usr/lib/systemd/system/fedora-kinoite-plasmalogin-workaround.service
+    /usr/lib/systemd/system-preset/82-kinoite.preset
+    /usr/lib/rpm-ostree/tmpfiles.d/plasma-login-manager.conf
+    /etc/.fedora-kinoite-plasmalogin-workaround
+    /etc/systemd/system/multi-user.target.wants/fedora-kinoite-plasmalogin-workaround.service
+    /usr/etc/systemd/system/multi-user.target.wants/fedora-kinoite-plasmalogin-workaround.service
+
+    # Plasma desktop data that no installed RPM owns. Only a running
+    # plasmashell reads these: look-and-feel themes, shell layouts, avatars,
+    # weather data, the welcome app, the KInfoCenter module dirs, KDE session
+    # env/shutdown dirs and Bazzite's pinned launchers.
+    # /usr/share/plasma/plasmoids stays because kde-connect owns its applet
+    # there. The /usr/etc copies are removed too: bootc's etc merge must not
+    # copy a removed config back into a fresh /etc.
+    /usr/share/plasma/avatars
+    /usr/share/plasma/kickeractions
+    /usr/share/plasma/kinfocenter
+    /usr/share/plasma/look-and-feel
+    /usr/share/plasma/plasma-welcome
+    /usr/share/plasma/shells
+    /usr/share/plasma/weather
+    /usr/share/plasma/weather_legacy
+    /usr/share/kwin
+    /usr/share/kde4
+    /usr/share/kde-settings
+    /usr/share/color-schemes
+    /usr/share/kservices5
+    /usr/lib/systemd/user/plasma-core.target.wants
+    /etc/kde
+    /usr/etc/kde
+    /etc/xdg/KDE
+    /etc/xdg/PlasmaDiscoverUpdates
+    /usr/etc/xdg/KDE
+    /usr/etc/xdg/PlasmaDiscoverUpdates
+    /usr/bin/kde-ptyxis
+    /usr/share/xdg-terminal-exec/kde-xdg-terminals.list
+)
+
+for kde_leftover in "${kde_unowned_leftovers[@]}"; do
+    if rpm -qf "${kde_leftover}" >/dev/null 2>&1; then
+        echo "'${kde_leftover}' is now owned by an RPM; re-audit the KDE cleanup" >&2
+        exit 1
+    fi
+    rm -rfv "${kde_leftover}"
+done
+
+# kf6-kwallet is a hard dependency of KIO (KDE Connect's file handling), and it
+# ships the KDE Secret Service compatibility layer and its xdg-desktop-portal
+# backend. gregOS deliberately stores secrets in GNOME Keyring (see the
+# credential-storage section below); the wallet libraries and daemon stay for
+# KDE Connect's own wallet use, but nothing may activate ksecretd as a Secret
+# Service. The KWallet 5 name is a legacy alias with no KF5 consumer here.
+kde_secret_leftovers=(
+    /usr/share/dbus-1/services/org.kde.secretservicecompat.service
+    /usr/share/dbus-1/services/org.freedesktop.impl.portal.desktop.kwallet.service
+    /usr/share/dbus-1/services/org.kde.kwalletd5.service
+    /usr/share/xdg-desktop-portal/portals/kwallet.portal
+    /usr/share/applications/org.kde.ksecretd.desktop
+    # Plasma's "Open System Settings" scheme handler. No Plasma System
+    # Settings exists on this image, so the handler is a dead entry point.
+    /usr/share/applications/org.kde.plasma.settings.open.desktop
+)
+for kde_leftover in "${kde_secret_leftovers[@]}"; do
+    rm -fv "${kde_leftover}"
+done
+
+# KDE Connect's dependency chain is intentional; keep it pinned so a Fedora
+# split or rename forces a re-audit instead of silently changing the image.
+kde_connect_deps=(
+    kde-connect
+    kdeconnectd
+    kde-cli-tools
+    libkworkspace6
+    plasma-workspace-common
+    kf6-kiconthemes
+    kf6-breeze-icons
+    breeze-icon-theme
+)
+
+# The broad desktop cleanup runs before kde-connect is installed. If a future
+# application dependency drags the actual Plasma workspace or login manager
+# back in, these checks catch it.
+kde_plasma_absent_pkgs=(
+    plasma-desktop
+    plasma-workspace
+    plasma-workspace-wayland
+    plasma-integration
+    plasma-login-manager
+    plasmalogin
+    sddm
+    sddm-wayland
+    kwin
+    kwin-wayland
+    kscreen
+    kscreenlocker
+    plasma-nm
+    plasma-pa
+    plasma-systemmonitor
+    plasma-discover
+    plasma-welcome
+    plasma-breeze
+    breeze-gtk
+    kde-gtk-config
+    kactivitymanagerd
+    khotkeys
+    krunner
+    kmenuedit
+    kinfocenter
+    ksystemstats
+    ksystemlog
+    kwalletmanager
+    polkit-kde
+    xdg-desktop-portal-kde
+)
+
+assert_kde_cleanup() {
+    for kde_pkg in "${kde_plasma_absent_pkgs[@]}"; do
+        if rpm -q "${kde_pkg}" >/dev/null 2>&1; then
+            echo "Plasma desktop package '${kde_pkg}' is installed; the KDE cleanup is incomplete" >&2
+            exit 1
+        fi
+    done
+
+    # Catch new Plasma/KWin/SDDM subpackages the explicit list above does not
+    # know yet. plasma-workspace-common is the one allowed plasma-* package
+    # (KDE Connect's kde-cli-tools chain requires it).
+    kde_unexpected_prefixes="$(
+        rpm -qa --qf '%{NAME}\n' \
+            | grep -E '^(plasma|kwin|sddm)' \
+            | grep -Ev '^plasma-workspace-common$' \
+            | sort -u || true
+    )"
+    if [[ -n "${kde_unexpected_prefixes}" ]]; then
+        echo "unexpected Plasma/KWin/SDDM packages are installed:" >&2
+        printf '%s\n' "${kde_unexpected_prefixes}" >&2
+        exit 1
+    fi
+
+    for kde_connect_dep in "${kde_connect_deps[@]}"; do
+        if ! rpm -q "${kde_connect_dep}" >/dev/null 2>&1; then
+            echo "KDE Connect dependency '${kde_connect_dep}' is missing; re-audit the KDE section" >&2
+            exit 1
+        fi
+    done
+    if [[ ! -x /usr/bin/kde-open ]]; then
+        echo "kde-open is missing; kde-cli-tools no longer provides KDE Connect's file opener" >&2
+        exit 1
+    fi
+
+    for kde_leftover in "${kde_unowned_leftovers[@]}" "${kde_secret_leftovers[@]}"; do
+        if [[ -e "${kde_leftover}" || -L "${kde_leftover}" ]]; then
+            echo "'${kde_leftover}' survived the KDE cleanup" >&2
+            exit 1
+        fi
+    done
+
+    if grep -rq 'fedora-kinoite-plasmalogin-workaround' \
+        /usr/lib/systemd/system-preset 2>/dev/null; then
+        echo "a systemd preset still enables the removed plasmalogin workaround" >&2
+        exit 1
+    fi
+}
+assert_kde_cleanup
+
 ### Keep image thumbnailers
 ##
 ## Nautilus thumbnails images and videos through the thumbnailer entries in
@@ -903,16 +1095,18 @@ done
 ##   20-gregos-zswap.toml   zswap tuning (see the zswap section above).
 ##   30-gregos-gaming.toml  x86 gaming tweaks (split_lock_detect, UMIP).
 ##
-## bootc reads these files on every deployment path this image has (bootc
-## install for disk/ISO images, bootc switch --mutate-in-place from the ISO
-## kickstart, and bootc upgrade diffs them against the previous image while
-## preserving machine-local kernel arguments). The `bootc container lint` step
-## at the end of the Containerfile already fails the build on malformed TOML;
-## what no step checks until now is that the files are still there and still
-## carry the arguments they are supposed to. Fail the build so a future cleanup
-## or rename cannot silently drop anti-cheat requirements or the zswap/gaming
-## tweaks. Each match is made against the quoted array entry, so extra
-## commentary in the files cannot gracefully satisfy a check.
+## bootc reads these files when it creates a deployment (bootc install for
+## disk/ISO images, bootc switch --mutate-in-place from the ISO kickstart, and
+## bootc upgrade, which diffs them against the previous image while preserving
+## machine-local kernel arguments). `rpm-ostree upgrade`, Bazzite's other update
+## path, does not read them at all: it carries the previous deployment's kernel
+## command line forward. The reconciler below closes that gap. The `bootc
+## container lint` step at the end of the Containerfile already fails the build
+## on malformed TOML; what no step checks until now is that the files are still
+## there and still carry the arguments they are supposed to. Fail the build so a
+## future cleanup or rename cannot silently drop anti-cheat requirements or the
+## zswap/gaming tweaks. Each match is made against the quoted array entry, so
+## extra commentary in the files cannot gracefully satisfy a check.
 
 for kargs_file in 10-gregos-eac2.toml 20-gregos-zswap.toml 30-gregos-gaming.toml; do
     if [[ ! -e "/usr/lib/bootc/kargs.d/${kargs_file}" ]]; then
@@ -945,6 +1139,120 @@ for gaming_karg in split_lock_detect=off clearcpuid=umip; do
         exit 1
     fi
 done
+
+### Reconcile kernel arguments on rpm-ostree-updated deployments
+##
+## bootc's kargs.d diff has one blind spot: it compares the booted image's
+## kargs.d with the new image's kargs.d, not with the actual /proc/cmdline. A
+## deployment updated by `rpm-ostree upgrade` keeps its old command line; the
+## new image's kargs.d then sits in /usr without the arguments having reached
+## the bootloader. Because a later bootc deployment sees the same kargs.d on
+## both sides, it computes an empty diff and never adds them. That is how
+## iommu.passthrough=0 was lost from the EAC2 baseline on an already-installed
+## system even though the file shipped in its image.
+##
+## gregos-kargs-apply.timer runs shortly after boot and stages any declared
+## argument missing from /proc/cmdline through `rpm-ostree kargs`, preserving
+## machine-local arguments. A timer, rather than an early service, keeps staging
+## off the boot path. The helper leaves an already-staged deployment alone and
+## never reboots by itself. It is Python (tomllib), like the other runtime
+## helpers, and honours match-architectures exactly like bootc.
+
+for kargs_apply_file in \
+    /usr/libexec/gregos/kargs-apply \
+    /usr/lib/systemd/system/gregos-kargs-apply.service \
+    /usr/lib/systemd/system/gregos-kargs-apply.timer; do
+    if [[ ! -e "${kargs_apply_file}" ]]; then
+        echo "kernel argument reconciliation file is missing: ${kargs_apply_file}" >&2
+        exit 1
+    fi
+done
+
+if [[ ! -x /usr/libexec/gregos/kargs-apply ]]; then
+    echo "the kernel argument reconciliation helper is not executable" >&2
+    exit 1
+fi
+
+if ! PYTHONPYCACHEPREFIX=/tmp/gregos-pycache PYTHONDONTWRITEBYTECODE=1 \
+    python3 -m py_compile /usr/libexec/gregos/kargs-apply; then
+    echo "the kernel argument reconciliation helper has a Python syntax error" >&2
+    exit 1
+fi
+
+for kargs_service_setting in \
+    'ExecStart=/usr/libexec/gregos/kargs-apply' \
+    'ConditionPathExists=/run/ostree-booted' \
+    'ConditionPathExists=/usr/bin/rpm-ostree'; do
+    if ! grep -qxF "${kargs_service_setting}" /usr/lib/systemd/system/gregos-kargs-apply.service; then
+        echo "'${kargs_service_setting}' is missing from gregos-kargs-apply.service" >&2
+        exit 1
+    fi
+done
+
+if ! grep -qxF 'Unit=gregos-kargs-apply.service' /usr/lib/systemd/system/gregos-kargs-apply.timer; then
+    echo "gregos-kargs-apply.timer does not start gregos-kargs-apply.service" >&2
+    exit 1
+fi
+
+# Exercise the helper with a temporary kargs.d, cmdline and fake rpm-ostree, so
+# a parser or matching regression fails the build instead of silently leaving an
+# EAC2 argument off the kernel command line. The fake records the kargs call and
+# reports an idle deployment.
+kargs_apply_test="$(mktemp -d)"
+mkdir -p "${kargs_apply_test}/kargs.d"
+cat > "${kargs_apply_test}/kargs.d/10-test.toml" <<'EOF'
+kargs = ["lockdown=integrity", "iommu.passthrough=0", "quiet rhgb"]
+EOF
+cat > "${kargs_apply_test}/kargs.d/20-other-arch.toml" <<'EOF'
+kargs = ["skipped=1"]
+match-architectures = ["aarch64"]
+EOF
+cat > "${kargs_apply_test}/rpm-ostree" <<'EOF'
+#!/bin/bash
+if [[ "$1" == status ]]; then
+    printf '%s\n' '{"deployments":[{"staged":false}]}'
+    exit 0
+fi
+printf '%s\n' "$*" >> "${GREGOS_TEST_LOG}"
+EOF
+chmod +x "${kargs_apply_test}/rpm-ostree"
+printf 'lockdown=integrity quiet rhgb\n' > "${kargs_apply_test}/cmdline"
+
+GREGOS_TEST_LOG="${kargs_apply_test}/calls" \
+GREGOS_KARGS_NO_NOTIFY=1 \
+GREGOS_KARGS_DIR="${kargs_apply_test}/kargs.d" \
+GREGOS_CMDLINE="${kargs_apply_test}/cmdline" \
+GREGOS_RPM_OSTREE="${kargs_apply_test}/rpm-ostree" \
+GREGOS_ARCH=x86_64 \
+    python3 /usr/libexec/gregos/kargs-apply > "${kargs_apply_test}/output" 2>&1
+
+if [[ ! -e "${kargs_apply_test}/calls" ]] || ! grep -qxF \
+    'kargs --unchanged-exit-77 --append-if-missing=iommu.passthrough=0' \
+    "${kargs_apply_test}/calls"; then
+    echo "the kernel argument helper did not stage the missing IOMMU argument" >&2
+    cat "${kargs_apply_test}/output" >&2
+    exit 1
+fi
+if grep -qF 'skipped=1' "${kargs_apply_test}/output" "${kargs_apply_test}/calls"; then
+    echo "the kernel argument helper ignored match-architectures" >&2
+    exit 1
+fi
+
+printf 'lockdown=integrity iommu.passthrough=0 quiet rhgb\n' > "${kargs_apply_test}/cmdline"
+rm -f "${kargs_apply_test}/calls"
+GREGOS_TEST_LOG="${kargs_apply_test}/calls" \
+GREGOS_KARGS_NO_NOTIFY=1 \
+GREGOS_KARGS_DIR="${kargs_apply_test}/kargs.d" \
+GREGOS_CMDLINE="${kargs_apply_test}/cmdline" \
+GREGOS_RPM_OSTREE="${kargs_apply_test}/rpm-ostree" \
+GREGOS_ARCH=x86_64 \
+    python3 /usr/libexec/gregos/kargs-apply > "${kargs_apply_test}/output" 2>&1
+
+if [[ -e "${kargs_apply_test}/calls" ]]; then
+    echo "the kernel argument helper staged arguments that were already present" >&2
+    exit 1
+fi
+rm -rf "${kargs_apply_test}"
 
 ### GPU-variant configuration
 ##
@@ -1311,7 +1619,7 @@ fi
 
 ### Laptop lid, clamshell mode, sleep states and critical battery
 ##
-## The image ships six pieces for laptop power behavior:
+## The image ships eight pieces for laptop power behavior:
 ##
 ##   /usr/libexec/gregos/clamshell
 ##       The session's lid and battery handler. It reads the lid state, the AC
@@ -1329,6 +1637,13 @@ fi
 ##       AC for the fastest resume, deep (ACPI S3) on battery to preserve it.
 ##       Hibernation is a different sleep action and is not selected here.
 ##       The state cannot be changed once the machine is asleep.
+##
+##   /usr/lib/systemd/system-sleep/55-gregos-usb-wake
+##       Runs before every suspend and re-arms power/wakeup on the USB
+##       keyboard/mouse path: HID devices with a boot/keyboard/mouse interface
+##       plus every hub above them, including the root hub. This is the part
+##       that lets a suspend with the lid shut resume on a key press or a mouse
+##       click instead of needing the lid opened.
 ##
 ##   /usr/lib/systemd/user/gregos-clamshell.service
 ##       The per-user unit. It must be a user service: turning an output off is
@@ -1356,17 +1671,24 @@ fi
 ##       requests a clean logind PowerOff for the greeter, a TTY, or a stopped
 ##       or broken session daemon.
 ##
+##   /usr/lib/udev/rules.d/99-gregos-usb-wake.rules
+##       Enables power/wakeup on USB hubs (class 09, including root hubs) as
+##       soon as they are added. HID devices already arm their own wakeup, but
+##       a disabled hub drops their remote-wakeup request; the hook above
+##       re-asserts both sides immediately before every suspend.
+##
 ## Losing any piece silently reverts lid handling to logind's plain suspend
 ## (or worse, logind's ignore when docked), leaves every suspend on the kernel
-## default state, or removes the emergency shutdown, so verify the whole chain
-## here, plus syntax checks of the Python daemon and the sleep hook. The daemon
-## is a long-running process started at login: a syntax error would show up as
-## a restart loop on a user's laptop, not as a build failure, without this
-## check.
+## default state, removes wakeup through a dock, or removes the emergency
+## shutdown, so verify the whole chain here, plus syntax checks of the Python
+## daemon and both sleep hooks. The daemon is a long-running process started at
+## login: a syntax error would show up as a restart loop on a user's laptop, not
+## as a build failure, without this check.
 
 for clamshell_file in \
     /usr/libexec/gregos/clamshell \
     /usr/lib/systemd/system-sleep/50-gregos-sleep-state \
+    /usr/lib/systemd/system-sleep/55-gregos-usb-wake \
     /usr/lib/systemd/user/gregos-clamshell.service \
     /usr/lib/systemd/user/niri.service.d/10-gregos-clamshell.conf \
     /etc/systemd/logind.conf.d/10-gregos-lid.conf \
@@ -1379,9 +1701,29 @@ done
 
 for clamshell_binary in \
     /usr/libexec/gregos/clamshell \
-    /usr/lib/systemd/system-sleep/50-gregos-sleep-state; do
+    /usr/lib/systemd/system-sleep/50-gregos-sleep-state \
+    /usr/lib/systemd/system-sleep/55-gregos-usb-wake; do
     if [[ ! -x "${clamshell_binary}" ]]; then
         echo "power support script is not executable: ${clamshell_binary}" >&2
+        exit 1
+    fi
+done
+
+# USB hubs must stay armed as wake sources so a keyboard or mouse behind a
+# dock can resume a deliberately suspended laptop without opening the lid.
+# The rule is a single line; assert the matcher and the write together.
+usb_wake_rule=/usr/lib/udev/rules.d/99-gregos-usb-wake.rules
+if [[ ! -e "${usb_wake_rule}" ]]; then
+    echo "USB wake udev rule is missing: ${usb_wake_rule}" >&2
+    exit 1
+fi
+for usb_wake_setting in \
+    'SUBSYSTEM=="usb"' \
+    'ENV{DEVTYPE}=="usb_device"' \
+    'ATTR{bDeviceClass}=="09"' \
+    'ATTR{power/wakeup}="enabled"'; do
+    if ! grep -qF "${usb_wake_setting}" "${usb_wake_rule}"; then
+        echo "'${usb_wake_setting}' is missing from the USB wake udev rule" >&2
         exit 1
     fi
 done
@@ -1494,6 +1836,26 @@ for sleep_hook_marker in \
     fi
 done
 
+# The USB wake hook must arm the complete path (device + hubs) before every
+# suspend. A syntax error or a lost marker would silently bring back the
+# "suspend with the lid shut and only the lid can wake it" failure.
+if ! bash -n /usr/lib/systemd/system-sleep/55-gregos-usb-wake; then
+    echo "the USB wake hook has a shell syntax error" >&2
+    exit 1
+fi
+for usb_wake_hook_marker in \
+    '/sys/bus/usb/devices' \
+    'power/wakeup' \
+    'bDeviceClass' \
+    'bInterfaceClass' \
+    'SYSTEMD_SLEEP_ACTION' \
+    'suspend'; do
+    if ! grep -qF "${usb_wake_hook_marker}" /usr/lib/systemd/system-sleep/55-gregos-usb-wake; then
+        echo "'${usb_wake_hook_marker}' is missing from the USB wake hook" >&2
+        exit 1
+    fi
+done
+
 # Exercise the AC and battery choices against a throwaway sysfs tree. The
 # hook's path variables are redirected in a copy, so this never touches the
 # build host's real sleep state.
@@ -1573,6 +1935,69 @@ if module.battery_capacity() != 37:
 PY
 then
     echo "the clamshell daemon misreads the ACPI lid or battery state" >&2
+    exit 1
+fi
+
+# Exercise the USB wake hook against a throwaway sysfs tree. Only the hook's
+# path variable is redirected in a copy, so the build host's real wakeup
+# settings are never touched. The tree has a root hub, an external hub, a
+# keyboard, a headset dongle and a camera: the first three must be armed, the
+# other two must keep their existing disabled setting.
+usb_wake_test="${sleep_state_test}/usb"
+mkdir -p \
+    "${usb_wake_test}/usb3/power" \
+    "${usb_wake_test}/3-3/power" \
+    "${usb_wake_test}/3-3.1.3/power" \
+    "${usb_wake_test}/3-3.1.3/3-3.1.3:1.0" \
+    "${usb_wake_test}/3-3.1.4/power" \
+    "${usb_wake_test}/3-3.1.4/3-3.1.4:1.0" \
+    "${usb_wake_test}/3-2/power" \
+    "${usb_wake_test}/3-2/3-2:1.0"
+printf '09\n' > "${usb_wake_test}/usb3/bDeviceClass"
+printf 'disabled\n' > "${usb_wake_test}/usb3/power/wakeup"
+printf '09\n' > "${usb_wake_test}/3-3/bDeviceClass"
+printf 'disabled\n' > "${usb_wake_test}/3-3/power/wakeup"
+printf '00\n' > "${usb_wake_test}/3-3.1.3/bDeviceClass"
+printf 'disabled\n' > "${usb_wake_test}/3-3.1.3/power/wakeup"
+printf '03\n' > "${usb_wake_test}/3-3.1.3/3-3.1.3:1.0/bInterfaceClass"
+printf '01\n' > "${usb_wake_test}/3-3.1.3/3-3.1.3:1.0/bInterfaceSubClass"
+printf '01\n' > "${usb_wake_test}/3-3.1.3/3-3.1.3:1.0/bInterfaceProtocol"
+printf '00\n' > "${usb_wake_test}/3-3.1.4/bDeviceClass"
+printf 'disabled\n' > "${usb_wake_test}/3-3.1.4/power/wakeup"
+printf '03\n' > "${usb_wake_test}/3-3.1.4/3-3.1.4:1.0/bInterfaceClass"
+printf '00\n' > "${usb_wake_test}/3-3.1.4/3-3.1.4:1.0/bInterfaceSubClass"
+printf '00\n' > "${usb_wake_test}/3-3.1.4/3-3.1.4:1.0/bInterfaceProtocol"
+printf '00\n' > "${usb_wake_test}/3-2/bDeviceClass"
+printf 'disabled\n' > "${usb_wake_test}/3-2/power/wakeup"
+printf '0e\n' > "${usb_wake_test}/3-2/3-2:1.0/bInterfaceClass"
+
+sed -e "s|^usb_devices_glob=.*|usb_devices_glob=\"${usb_wake_test}/*\"|" \
+    /usr/lib/systemd/system-sleep/55-gregos-usb-wake > "${sleep_state_test}/usb-wake-hook"
+chmod +x "${sleep_state_test}/usb-wake-hook"
+if ! grep -qF "${usb_wake_test}/*" "${sleep_state_test}/usb-wake-hook"; then
+    echo "the USB wake test could not redirect the hook's device path" >&2
+    exit 1
+fi
+
+SYSTEMD_SLEEP_ACTION=suspend "${sleep_state_test}/usb-wake-hook" pre suspend
+for usb_wake_armed in usb3 3-3 3-3.1.3; do
+    if [[ "$(cat "${usb_wake_test}/${usb_wake_armed}/power/wakeup")" != "enabled" ]]; then
+        echo "the USB wake hook did not arm ${usb_wake_armed}" >&2
+        exit 1
+    fi
+done
+for usb_wake_untouched in 3-3.1.4 3-2; do
+    if [[ "$(cat "${usb_wake_test}/${usb_wake_untouched}/power/wakeup")" != "disabled" ]]; then
+        echo "the USB wake hook armed non-input device ${usb_wake_untouched}" >&2
+        exit 1
+    fi
+done
+
+# The hook is a pre-sleep hook: a post-phase run must not change anything.
+printf 'disabled\n' > "${usb_wake_test}/usb3/power/wakeup"
+SYSTEMD_SLEEP_ACTION=suspend "${sleep_state_test}/usb-wake-hook" post suspend
+if [[ "$(cat "${usb_wake_test}/usb3/power/wakeup")" != "disabled" ]]; then
+    echo "the USB wake hook changed state in its post phase" >&2
     exit 1
 fi
 
@@ -1754,6 +2179,11 @@ ln -sfn /usr/lib/systemd/system/greetd.service /etc/systemd/system/display-manag
 systemctl enable gregos-niri-config-seed.service
 systemctl enable gregos-gnupg-config-seed.service
 systemctl enable gregos-zswap-setup.service
+systemctl enable gregos-kargs-apply.timer
+if ! systemctl is-enabled gregos-kargs-apply.timer >/dev/null 2>&1; then
+    echo "gregos-kargs-apply.timer is not enabled after enablement" >&2
+    exit 1
+fi
 
 #### Example for enabling a System Unit File
 
@@ -2299,3 +2729,7 @@ for btrfs_snapshot_pkg in btrfs-assistant snapper snapper-libs btrfsmaintenance;
         exit 1
     fi
 done
+
+# The KDE cleanup ran before the snap/Nix/fingerprint transactions. None of them
+# may pull a Plasma desktop component or the KDE Secret Service back in.
+assert_kde_cleanup

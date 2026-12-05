@@ -44,9 +44,11 @@ environment with a tiling-compositor setup:
   editor for Wayland; Qt apps are themed with `qt6ct`.
 - KDE Plasma and GNOME desktop environments are **removed** at build time, along with most of their
   desktop-specific applications (see `REMOVE_PATTERNS` in [build_files/build.sh](./build_files/build.sh)).
-  The rest of Bazzite's stack is kept: gamescope, drivers, ujust, Bazzite Portal, Waydroid,
-  Cockpit, the audio stack, and so on. **Bazaar** and **Bold Brew** are removed as well — software and
-  system management is centered on LinuxToys instead.
+  KDE Connect remains, so its hard RPM dependency chain (a few KDE Frameworks libraries plus
+  `plasma-workspace-common` and the Breeze icon theme) is expected; the Plasma workspace, KWin, SDDM
+  and the KDE Secret Service are not. The rest of Bazzite's stack is kept: gamescope, drivers, ujust,
+  Bazzite Portal, Waydroid, Cockpit, the audio stack, and so on. **Bazaar** and **Bold Brew** are
+  removed as well — software and system management is centered on LinuxToys instead.
 - **No Btrfs snapshot management** — Btrfs Assistant, Snapper (`snapper`, `snapper-libs`) and
   `btrfsmaintenance` are removed, along with Bazzite Portal's "Configure btrfs snapshots" entry and the
   `ujust configure-snapshots` recipe that drove them. Rollbacks are covered by rpm-ostree deployments, Nix
@@ -68,6 +70,11 @@ environment with a tiling-compositor setup:
   file-descriptor limit) stays, so game launchers and tools can be installed on demand — through Nix or
   LinuxToys at post-install time. [`latencydevil`](https://github.com/psygreg/latencydevil) is likewise
   handled by LinuxToys at post-install time instead of being baked into the image.
+- **EasyAntiCheat 2 baseline kernel arguments** — kernel lockdown, kexec loading disabled, IOMMU
+  enabled and constrained to translated domains (`lockdown=integrity`,
+  `sysctl.kernel.kexec_load_disabled=1`, `intel_iommu=on`, `amd_iommu=on`, `iommu.passthrough=0`),
+  shipped as a bootc karg drop-in and reconciled after boot on systems updated with `rpm-ostree`. See
+  [Kernel arguments and EAC2](#kernel-arguments-and-eac2).
 - **[`niri-resume`](https://github.com/psygreg/niri-resume) session resume** — the apps open when a session
   ends come back at the next login, with their workspace, size, maximized/fullscreen state and position.
   Noctalia's Log out / Shut down / Reboot actions (`dotfiles/noctalia/15-gregos-session-actions.toml`) run
@@ -81,9 +88,11 @@ environment with a tiling-compositor setup:
 - **Laptop lid policy and clamshell mode** — closing the lid on battery hibernates when the system
   supports it and suspends otherwise; on AC with an external display it keeps the session alive in
   clamshell mode with the internal panel off, and unplugging power or the display falls back to the
-  battery-preserving action. Suspends use `s2idle` on AC and `deep` (S3) on battery when the
-  firmware exposes them. At 5% battery or below the session runs `niri-resume save-shutdown` (and
-  UPower has a 3% no-session fallback) instead of letting the machine die. See
+  battery-preserving action. Clamshell mode still follows Noctalia's idle timers, and the USB
+  keyboard/mouse path is re-armed before every suspend so a lid-closed machine can resume from its
+  peripherals instead of only the lid. Suspends use `s2idle` on AC and `deep` (S3) on battery when
+  the firmware exposes them. At 5% battery or below the session runs `niri-resume save-shutdown`
+  (and UPower has a 3% no-session fallback) instead of letting the machine die. See
   [Laptop lid and clamshell mode](#laptop-lid-and-clamshell-mode).
 - **[LinuxToys](https://github.com/psygreg/linuxtoys)** is layered on top, installed at build time from the
   `.rpm` asset of its latest GitHub release — so every image build automatically picks up the newest
@@ -271,7 +280,7 @@ The mouse-wheel binds use a 150 ms cooldown so one scroll step doesn't move seve
 
 ## Laptop lid and clamshell mode
 
-A laptop lid closes into one of two paths, implemented by `gregos-clamshell`, a systemd user service
+A laptop lid closes into one of three paths, implemented by `gregos-clamshell`, a systemd user service
 started with the niri session:
 
 - **On battery** — the machine hibernates when logind reports hibernation as available
@@ -286,8 +295,24 @@ started with the niri session:
   unplugging peripherals cannot kick the machine out of the mode. An output is only turned off after
   niri reports an external display that it is actually driving, so a connector that merely claims to
   be connected cannot leave the session without a display.
+  Clamshell mode still follows Noctalia's idle timers: an idle Lock & Suspend will suspend the
+  machine after the configured timeout. What is fixed here is resume — the USB keyboard/mouse path
+  is kept armed so the suspended machine can be woken with a key press or a mouse click even with
+  the lid shut.
+- **USB wake with the lid shut** — `/usr/lib/udev/rules.d/99-gregos-usb-wake.rules` enables
+  `power/wakeup` on USB hubs (class 09, including root hubs) at hotplug, and the pre-sleep hook
+  `/usr/lib/systemd/system-sleep/55-gregos-usb-wake` re-arms HID keyboards/mice and every hub above
+  them immediately before every suspend. Keyboards and mice normally arm their own wakeup, but a
+  disabled hub between them and the host drops the remote-wakeup request; with the whole chain
+  armed, a suspended docked laptop can be resumed with the keyboard or mouse instead of the lid.
+  Cameras, fingerprint readers, audio dongles and network adapters keep their own wakeup setting
+  and are not armed by the hook.
+  If the lid is still the only wake source, the limit is outside the OS wakeup bits: some
+  monitor/dock hubs do not forward remote wakeup, and some ThinkPad firmware needs a BIOS update or
+  an "Always On USB" / USB wake setting. Connecting the keyboard directly to the laptop, or using
+  the power button (kept enabled as a wake source), still works in that case.
 - **Opening the lid** — leaves clamshell mode and turns the internal panel back on.
-- **Unplugging the external display or AC while in clamshell** — immediately re-evaluates the policy
+- **Unplugging the external display or AC while in clamshell** — re-evaluates the policy immediately
   and takes the battery-preserving action above.
 
 Sleep state selection is separate from the lid policy and applies to every suspend the system
@@ -351,7 +376,9 @@ immediately.
 
 Noctalia's idle timers are enabled by default: lock after 420 s, screen off after 480 s, and
 lock + suspend after 900 s. They can be changed or disabled in Noctalia's Settings. The
-sleep-state hook makes an idle suspend `s2idle` on AC and `deep` on battery. Idle suspend does
+sleep-state hook makes an idle suspend `s2idle` on AC and `deep` on battery. Idle suspend works
+the same way in clamshell mode: the machine may suspend with the lid shut, and the USB wake hook
+arms the docked keyboard/mouse path so a key press or a mouse click resumes it. Idle suspend does
 not automatically become hibernate; use a Noctalia custom idle command that runs
 `systemctl hibernate` if that is wanted, or close the lid, which does hibernate on battery when
 available.
@@ -472,7 +499,8 @@ RAM (shrinker enabled), spilling over to whatever swap device is present.
 The configuration ships in two independent places so it applies on every path:
 
 - `/usr/lib/bootc/kargs.d/20-gregos-zswap.toml` — kernel command line arguments, applied by bootc when it
-  creates this image's deployment.
+  creates this image's deployment and reconciled after boot by `gregos-kargs-apply.timer` (see
+  [Kernel arguments and EAC2](#kernel-arguments-and-eac2)).
 - `gregos-zswap-setup.service` — mirrors any parameter not already set on the kernel command line to
   `/sys/kernel/zswap` early at boot. If you set your own `zswap.*=` arguments, those win and the service
   skips them.
@@ -481,6 +509,23 @@ No swap device ships with the image: create your own swap file or partition (see
 [the Bazzite swapfile guide](https://docs.bazzite.gg/Advanced/swapfile/)); zswap compresses in front of it
 either way. The live state is visible (and tunable) under `/sys/kernel/zswap/`, e.g.
 `cat /sys/kernel/zswap/current_pool_size`.
+
+# Kernel arguments and EAC2
+
+The image ships its kernel command line additions as bootc drop-ins under `/usr/lib/bootc/kargs.d/`.
+The EAC2 baseline enables kernel lockdown, disables kexec loading and turns the IOMMU on while keeping
+it in translated mode (`lockdown=integrity`, `sysctl.kernel.kexec_load_disabled=1`, `intel_iommu=on`,
+`amd_iommu=on`, `iommu.passthrough=0`). The zswap and x86 gaming arguments use the same mechanism; see
+[Swap: zswap instead of zram](#swap-zswap-instead-of-zram).
+
+bootc applies these arguments when it creates a deployment (install, switch and upgrade). A system
+updated with `rpm-ostree upgrade` keeps the previous deployment's kernel command line, so a drop-in
+added later would not reach the bootloader — and once that drop-in is already present in the booted
+image, later bootc upgrades compute an empty diff. To cover that path, `gregos-kargs-apply.timer` runs
+two minutes after boot, compares the drop-ins with `/proc/cmdline`, and stages any missing argument
+through `rpm-ostree kargs`. It preserves machine-local arguments, reports conflicting values instead of
+overwriting them, leaves an already-staged deployment alone and never reboots by itself. When it has to
+stage something it prints a wall message; a normal reboot applies the arguments.
 
 # Snap packages
 

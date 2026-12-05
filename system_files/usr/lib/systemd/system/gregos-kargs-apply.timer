@@ -1,0 +1,11 @@
+[Unit]
+Description=Reconcile the image's bootc kernel arguments shortly after boot
+Documentation=https://github.com/psygreg/gregOS#kernel-arguments-and-eac2
+
+[Timer]
+OnBootSec=2min
+AccuracySec=1min
+Unit=gregos-kargs-apply.service
+
+[Install]
+WantedBy=timers.target

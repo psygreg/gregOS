@@ -1,0 +1,263 @@
+#!/usr/bin/python3
+# Stage the bootc kernel arguments that are missing from the running deployment.
+#
+# bootc reconciles /usr/lib/bootc/kargs.d only when bootc itself creates a
+# deployment: it diffs the kargs.d files of the booted image against those of
+# the new image and applies that diff to the booted kernel command line.
+# Systems that update with `rpm-ostree upgrade` (still used when packages are
+# layered) never run that code, so a karg added to the image after installation
+# is silently missing. Worse, once the booted image already contains the new
+# kargs.d file, a later bootc upgrade sees the same file on both sides and
+# computes an empty diff, so bootc cannot add the argument afterwards either.
+#
+# This helper compares the kargs declared by the running image with
+# /proc/cmdline and stages the missing ones through `rpm-ostree kargs`, the
+# supported per-machine interface. It runs from gregos-kargs-apply.timer
+# shortly after boot. A deployment that is already staged is left alone and
+# reconciliation is retried after the next reboot; this helper never reboots
+# the machine by itself.
+#
+# Overridable for testing: GREGOS_KARGS_DIR, GREGOS_CMDLINE,
+# GREGOS_RPM_OSTREE, GREGOS_ARCH and GREGOS_KARGS_NO_NOTIFY. Pass --dry-run to
+# print the rpm-ostree command without running it.
+
+import json
+import os
+import platform
+import shlex
+import shutil
+import subprocess
+import sys
+import tomllib
+from pathlib import Path
+
+DEFAULT_KARGS_DIR = Path("/usr/lib/bootc/kargs.d")
+DEFAULT_CMDLINE = Path("/proc/cmdline")
+
+# uname -m names that differ from the Rust architecture names accepted by
+# bootc's match-architectures (std::env::consts::ARCH).
+RUST_ARCHES = {
+    "amd64": "x86_64",
+    "arm64": "aarch64",
+    "armv7l": "arm",
+    "i386": "x86",
+    "i486": "x86",
+    "i586": "x86",
+    "i686": "x86",
+    "ppc64le": "powerpc64",
+}
+
+
+def log(message: str, *, error: bool = False) -> None:
+    stream = sys.stderr if error else sys.stdout
+    print(f"gregos-kargs-apply: {message}", file=stream)
+
+
+def split_cmdline(text: str) -> list[str]:
+    """Split a kernel command line into individual arguments."""
+    try:
+        return shlex.split(text)
+    except ValueError:
+        # A malformed quote must not hide every other argument.
+        return text.split()
+
+
+def rust_arch() -> str:
+    machine = platform.machine()
+    return RUST_ARCHES.get(machine, machine)
+
+
+def load_required_kargs(kargs_dir: Path, arch: str) -> list[str]:
+    """Return the ordered, de-duplicated kargs declared by this image."""
+    required: list[str] = []
+    for path in sorted(kargs_dir.glob("*.toml")):
+        with path.open("rb") as stream:
+            config = tomllib.load(stream)
+        architectures = config.get("match-architectures")
+        if architectures is not None:
+            if not isinstance(architectures, list) or not all(
+                isinstance(item, str) for item in architectures
+            ):
+                raise ValueError(
+                    f"{path}: 'match-architectures' must be an array of strings"
+                )
+            if arch not in architectures:
+                continue
+        kargs = config.get("kargs")
+        if not isinstance(kargs, list) or not all(
+            isinstance(karg, str) for karg in kargs
+        ):
+            raise ValueError(f"{path}: 'kargs' must be an array of strings")
+        for karg in kargs:
+            required.extend(split_cmdline(karg))
+
+    unique: list[str] = []
+    seen: set[str] = set()
+    for karg in required:
+        if karg not in seen:
+            seen.add(karg)
+            unique.append(karg)
+    return unique
+
+
+def find_missing(
+    required: list[str], current: list[str]
+) -> tuple[list[str], list[tuple[str, list[str]]]]:
+    """Return kargs to append and kargs blocked by another value for their key."""
+    present = set(current)
+    by_key: dict[str, list[str]] = {}
+    for karg in current:
+        by_key.setdefault(karg.split("=", 1)[0], []).append(karg)
+
+    missing: list[str] = []
+    conflicts: list[tuple[str, list[str]]] = []
+    for karg in required:
+        if karg in present:
+            continue
+        existing = by_key.get(karg.split("=", 1)[0])
+        if existing is None:
+            missing.append(karg)
+        else:
+            conflicts.append((karg, existing))
+    return missing, conflicts
+
+
+def has_staged_deployment(rpm_ostree: str) -> bool:
+    """Return whether rpm-ostree already has a deployment waiting for reboot."""
+    result = subprocess.run(
+        [rpm_ostree, "status", "--json"],
+        capture_output=True,
+        check=False,
+        text=True,
+        timeout=120,
+    )
+    if result.returncode != 0:
+        raise RuntimeError(
+            "rpm-ostree status failed with exit code "
+            f"{result.returncode}: {result.stderr.strip()}"
+        )
+    status = json.loads(result.stdout)
+    return any(
+        deployment.get("staged", False)
+        for deployment in status.get("deployments", [])
+    )
+
+
+def stage_kargs(rpm_ostree: str, kargs: list[str]) -> subprocess.CompletedProcess[str]:
+    """Stage the missing arguments in a single rpm-ostree transaction."""
+    command = [rpm_ostree, "kargs", "--unchanged-exit-77"]
+    command.extend(f"--append-if-missing={karg}" for karg in kargs)
+    return subprocess.run(
+        command, capture_output=True, check=False, text=True, timeout=900
+    )
+
+
+def notify(message: str) -> None:
+    """Tell logged-in users that the machine wants a reboot."""
+    if os.environ.get("GREGOS_KARGS_NO_NOTIFY") == "1":
+        return
+    wall = shutil.which("wall")
+    if wall is None:
+        return
+    subprocess.run(
+        [wall, "-n", message],
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+        check=False,
+    )
+
+
+def main(argv: list[str]) -> int:
+    dry_run = "--dry-run" in argv[1:]
+    kargs_dir = Path(os.environ.get("GREGOS_KARGS_DIR", DEFAULT_KARGS_DIR))
+    cmdline_path = Path(os.environ.get("GREGOS_CMDLINE", DEFAULT_CMDLINE))
+    rpm_ostree = (
+        os.environ.get("GREGOS_RPM_OSTREE")
+        or shutil.which("rpm-ostree")
+        or "/usr/bin/rpm-ostree"
+    )
+    arch = os.environ.get("GREGOS_ARCH", rust_arch())
+
+    try:
+        required = load_required_kargs(kargs_dir, arch)
+        current = split_cmdline(cmdline_path.read_text().strip())
+    except (OSError, ValueError, tomllib.TOMLDecodeError) as error:
+        log(f"cannot read the kernel arguments: {error}", error=True)
+        return 1
+
+    missing, conflicts = find_missing(required, current)
+    for karg, existing in conflicts:
+        log(
+            f"required '{karg}' conflicts with the existing {' '.join(existing)}; "
+            "leaving the machine-local argument alone",
+            error=True,
+        )
+
+    if not missing:
+        if conflicts:
+            log(
+                "no new kernel arguments to stage; resolve the conflicts above",
+                error=True,
+            )
+        else:
+            log("all image kernel arguments are present")
+        return 0
+
+    log(f"missing image kernel arguments: {' '.join(missing)}")
+    command = [
+        rpm_ostree,
+        "kargs",
+        "--unchanged-exit-77",
+        *(f"--append-if-missing={karg}" for karg in missing),
+    ]
+    if dry_run:
+        log(f"dry run: would run {' '.join(shlex.quote(part) for part in command)}")
+        return 0
+
+    if shutil.which(rpm_ostree) is None:
+        log(
+            f"{rpm_ostree} is not installed; leaving kernel arguments to the host",
+            error=True,
+        )
+        return 0
+
+    try:
+        if has_staged_deployment(rpm_ostree):
+            log(
+                "a deployment is already staged; not replacing it, "
+                "will retry after the next reboot"
+            )
+            return 0
+        result = stage_kargs(rpm_ostree, missing)
+    except (
+        OSError,
+        RuntimeError,
+        subprocess.SubprocessError,
+        json.JSONDecodeError,
+    ) as error:
+        log(f"cannot stage the missing kernel arguments: {error}", error=True)
+        return 1
+
+    if result.stdout.strip():
+        print(result.stdout.strip())
+    if result.stderr.strip():
+        log(result.stderr.strip(), error=True)
+
+    if result.returncode == 77:
+        log("rpm-ostree reported no kernel argument change; nothing was staged")
+        return 0
+    if result.returncode != 0:
+        log(f"rpm-ostree kargs failed with exit code {result.returncode}", error=True)
+        return 1
+
+    message = (
+        "gregOS: staged kernel arguments required by this image "
+        f"({', '.join(missing)}). Reboot to apply them."
+    )
+    log(message)
+    notify(message)
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv))

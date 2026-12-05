@@ -1,0 +1,20 @@
+# bootc only reconciles /usr/lib/bootc/kargs.d when bootc creates a
+# deployment. Updating with `rpm-ostree upgrade` carries the old kernel
+# command line forward, so an argument added to a later image never arrives
+# (and a subsequent bootc upgrade sees the same kargs.d file in both the
+# booted and new images, making the diff empty). This oneshot stages the
+# missing arguments with `rpm-ostree kargs`, the supported interface for
+# machine-local kernel arguments, and leaves rebooting to the user.
+[Unit]
+Description=Stage bootc kernel arguments missing from the running rpm-ostree deployment
+Documentation=https://github.com/psygreg/gregOS#kernel-arguments-and-eac2
+ConditionPathExists=/run/ostree-booted
+ConditionPathExists=/usr/bin/rpm-ostree
+After=local-fs.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/libexec/gregos/kargs-apply
+Nice=10
+IOSchedulingClass=idle
+TimeoutStartSec=15min

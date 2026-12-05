@@ -50,9 +50,9 @@ gregOS/
 │       │   ├── sysctl.d/          # TCP path-MTU probing
 │       │   ├── sysusers.d/        # greeter account and device groups
 │       │   ├── tmpfiles.d/        # snap, Nix and greeter state directories
-│       │   ├── udev/rules.d/      # uaccess ACLs for GPU/compute nodes
-│       │   └── systemd/           # system units, user units, sleep hook
-│       ├── libexec/gregos/        # runtime helpers (clamshell, seeders, Nix/graphics/greeter glue)
+│       │   ├── udev/rules.d/      # uaccess ACLs and USB hub wakeup
+│       │   └── systemd/           # system units, user units, sleep hooks
+│       ├── libexec/gregos/        # runtime helpers (clamshell, seeders, kargs reconciliation, Nix/graphics/greeter glue)
 │       └── share/
 │           ├── gregos/            # Home Manager + snap assets (niri/Noctalia/GnuPG are staged from dotfiles)
 │           └── niri/defaults/     # per-user niri wrapper that includes /etc/niri
@@ -102,14 +102,15 @@ The `Justfile` is the developer and CI entrypoint:
 | Fetched assets | Resolves the latest LinuxToys x86_64 RPM and the latest `niri-resume` binary through `ghcurl`, installs them and asserts that they exist. |
 | Removals | Game launchers (`steam`, `lutris`, `heroic`) plus Bazzite's Steam wrappers, ProtonPlus and Protontricks hooks; `zram-generator`; KDE Plasma/GNOME package sets; Bazaar; Bold Brew; the iBus stack; a debloat set (MariaDB server, `makemkv`, `stress-ng`, VirtualBox guest additions, full `vim` while keeping `vi`); the Btrfs Assistant/Snapper stack. |
 | Selected apps | Nautilus, GNOME Keyring + Seahorse (`gcr3` is present and asserted), GNOME Disks, Text Editor, Loupe, Showtime, BlackBox Terminal, KDE Connect, `wlsunset`, `cava`, `ffmpegthumbnailer` and the glycin thumbnailers. |
+| KDE leftovers | Keeps KDE Connect's hard dependency chain (`kde-cli-tools` → `libkworkspace6` → `plasma-workspace-common`; `kf6-kiconthemes` → `kf6-breeze-icons` → `breeze-icon-theme`) and removes the unowned Bazzite Plasma/Kinoite leftovers (plasmalogin workaround unit/preset/helper/tmpfiles, Plasma look-and-feel/shell/avatar/weather dirs, KDE session dirs, `/usr/etc` copies) plus the KDE Secret Service activation from `kf6-kwallet`. Asserts no real Plasma desktop/login package returns. |
 | System files | `cp -avf /ctx/system_files/. /` after the desktop/removal RPM transactions, so image-owned units, drop-ins, kargs, tmpfiles, environment and configs win over package defaults. |
-| Integration assertions | Verifies the keyring chain and greetd PAM hooks, the XKB environment drop-ins, the bootc karg files, the thumbnailers, the desktop package set, and every removed stack. |
+| Integration assertions | Verifies the keyring chain and greetd PAM hooks, the XKB environment drop-ins, the bootc karg files and their rpm-ostree reconciler, the thumbnailers, the desktop package set, and every removed stack. |
 | Variant configuration | NVIDIA bases get the NVIDIA shader-cache variable and the niri "Limit Free Buffer Pool On Wayland Compositors" application profile; `nova` installs/validates `nvidia-gpu-firmware` + Mesa NVK/Zink and writes `40-gregos-nova-gsp.toml`; all variants get the shader-cache drop-in. |
 | Desktop deployment | Copies `dotfiles/niri` and `dotfiles/noctalia` into `/etc/niri`, `/usr/share/gregos` and `/etc/skel`; validates both niri configs; asserts session-resume, tap-to-click, input, Noctalia bar/dock/idle defaults and the absence of theme colors in the shipped Noctalia include. |
-| Power policy | Verifies the clamshell daemon, sleep hook, logind fallbacks, UPower drop-in and niri/unit drop-in; compiles the daemon; runs a throwaway sysfs test of the sleep-state hook and the lid/battery parsing. |
+| Power policy | Verifies the clamshell daemon, both sleep hooks, logind fallbacks, UPower drop-in, USB wake rule and niri/unit drop-in; compiles the daemon; runs throwaway tests of the sleep-state hook, the lid/battery parsing and the USB wake hook's device/hub selection. |
 | GnuPG | Copies the keyboxd-disabled `common.conf` into the image and `/etc/skel`; asserts that the shipped file never enables keyboxd. |
 | Fingerprint | Installs `fprintd` + `fprintd-pam`, enables authselect's `with-fingerprint` feature (so `system-auth`, used by sudo/polkit, gets `pam_fprintd`), and generates password-only `/etc/pam.d/greetd` and `/etc/pam.d/login` overrides from the packaged stacks with `system-auth` replaced by `password-auth`. Asserts the module, enrollment tool, D-Bus activation, and that the login services stay fingerprint-free. |
-| Login manager | Writes `/etc/greetd/config.toml`, disables SDDM/plasma-login-manager/GDM, enables `greetd.service`, points `display-manager.service` at it, and enables the niri/GnuPG config-seed and zswap units. |
+| Login manager | Writes `/etc/greetd/config.toml`, disables SDDM/plasma-login-manager/GDM, enables `greetd.service`, points `display-manager.service` at it, and enables the niri/GnuPG config-seed, zswap and kargs-reconciliation units. |
 | Snap | Installs `snapd`, `snapd-selinux` and `squashfuse`; creates `/snap -> var/lib/snapd/snap`; enables `snapd.socket` and the two self-bind mount units. |
 | Nix | Installs `busybox nix nix-daemon nix-legacy`; verifies packages, binaries, units, build users and the `/etc/zoneinfo` link; includes `nix.custom.conf`; validates `nix config show`; installs the Home Manager launcher/templates; installs 32-bit Mesa/NVIDIA libraries on x86_64; calls `nix-host-graphics.sh`; verifies both bundles; enables the Nix units and masks `nix-daemon.socket`. |
 | Final drift checks | Re-asserts that no game launcher or Btrfs snapshot package reappeared after the later package transactions. |
@@ -137,6 +138,7 @@ bootc deployment
 │    └─ gregos-nix-store.service → nix-store --init
 ├─ gregos-nix-graphics.service → bind /run/opengl-driver and /run/opengl-driver-32
 ├─ gregos-zswap-setup.service → mirrors zswap kargs to /sys/kernel/zswap
+├─ gregos-kargs-apply.timer → stages image kargs missing from an rpm-ostree deployment
 ├─ gregos-niri-config-seed.service → seeds/migrates niri + Noctalia defaults in existing homes
 ├─ gregos-gnupg-config-seed.service → keeps keyboxd disabled in root and user homes
 ├─ snapd.socket + var-lib-snapd-snap.mount + var-snap.mount
@@ -181,7 +183,9 @@ niri.service (user)
 | Lid closed on AC, no external display | Suspend. |
 | External display or AC unplugged in clamshell | Re-evaluate and take the battery-preserving action. |
 
-The internal panel is only turned off after niri reports an active external output, so a connector that claims to be connected but is not driven cannot leave the session displayless. Input devices deliberately do not participate in the condition.
+The internal panel is only turned off after niri reports an active external output, so a connector that claims to be connected but is not driven cannot leave the session displayless. Input devices deliberately do not participate in the condition. Clamshell mode does not suppress Noctalia's idle Lock & Suspend: the machine is still expected to suspend after the configured idle timeout.
+
+Resuming from that suspend with the lid shut depends on the USB wake path. `/usr/lib/udev/rules.d/99-gregos-usb-wake.rules` enables `power/wakeup` on USB hubs (class 09, including root hubs) at hotplug, and `/usr/lib/systemd/system-sleep/55-gregos-usb-wake` re-arms HID keyboards/mice and every hub above them immediately before every suspend. The hook covers dock re-enumeration and firmware/driver resets of the wakeup bits; cameras, fingerprint readers, audio dongles and network adapters are left at their own setting. Without this chain a suspended docked laptop can be woken only by the lid switch.
 
 `/usr/lib/systemd/system-sleep/50-gregos-sleep-state` runs before every suspend and writes `/sys/power/mem_sleep`: `s2idle` on AC (fastest resume), `deep` (ACPI S3) on battery. It only handles the `mem` states; hibernate is a separate action chosen by callers. The empty marker `/etc/gregos/no-sleep-state-hook` opts out and leaves the kernel default in place. `10-gregos-lid.conf` pins logind's fallback (suspend on every lid close) outside the niri session; `10-gregos-power-button.conf` makes logind ignore short power-button presses and power off on a long press. UPower's `10-gregos-critical-battery.conf` is the last-resort 3% `PowerOff` when no session daemon can run `niri-resume` (the greeter, a TTY, a stopped session).
 
@@ -203,11 +207,13 @@ Nix comes from Fedora's packages for the official Nix implementation, installed 
 - **Snap:** `snapd`, `snapd-selinux` and `squashfuse` ship in the image. The `/snap -> var/lib/snapd/snap` symlink is baked in because the immutable root cannot create it at runtime; `tmpfiles.d/gregos-snapd.conf` recreates snapd's `/var` tree on every boot; the two self-bind mount units provide the shared propagation snap refreshes need; `snapd.socket` is enabled and the daemon starts on first use. SELinux is enforcing, but Fedora has no AppArmor, so snaps run without AppArmor confinement.
 - **Homebrew:** remains available from the Bazzite base; only the Bold Brew wrapper is removed.
 - **Gaming stack:** the image ships no Steam/Lutris/Heroic, ProtonPlus or Protontricks, but keeps gamescope, GPU drivers, 32-bit libraries, the Nix graphics bundles and the Proton/Wine file-descriptor limit. EAC2 and x86 gaming kernel arguments ship under `/usr/lib/bootc/kargs.d/`; launchers and tools are installed through LinuxToys or Nix at post-install time.
+- **KDE Connect and its KDE dependencies:** KDE Connect is the only intentionally shipped KDE application. Its RPM hard-requires `kde-cli-tools`, which requires `libkworkspace6` → `plasma-workspace-common`; the KF6 QQC2/KIO stack requires `kf6-kiconthemes` → `kf6-breeze-icons` → `breeze-icon-theme`. Those are expected transitive dependencies, not Plasma leftovers: removing them would break KDE Connect's RPM graph and its `kde-open`/KIO paths. `build.sh` removes the unowned Plasma/Kinoite data those packages never owned and the KDE Secret Service activation that `kf6-kwallet` re-adds, while keeping KDE Connect's applet/data and the wallet daemon/libraries.
 - **Rollbacks:** there is no Btrfs snapshot stack. System rollbacks use rpm-ostree deployments, user packages use Nix generations/`nix profile rollback`, Flatpak uses commit history, and Snap uses revisions.
 
 ### 4.6 Credential and desktop security integration
 
 - **GNOME Keyring:** the packaged systemd user units stay disabled. `pam_gnome_keyring` starts `gnome-keyring-daemon --daemonize --login` during the greetd PAM session, unlocks the login keyring and leaves `GNOME_KEYRING_CONTROL` in the session environment. When an app first touches `org.freedesktop.secrets`, D-Bus activation runs `gnome-keyring-daemon --start --foreground --components=secrets`, which discovers the PAM-started daemon through the control socket and claims the name in the same process that holds the unlocked keyring. `gcr3` provides `gcr-prompter` for prompts that genuinely need one; `seahorse` is the management UI.
+- **KDE Secret Service:** `kf6-kwallet` is a hard KIO dependency of KDE Connect and ships `ksecretd`, the `org.kde.secretservicecompat` D-Bus service and the KWallet Secret portal descriptor. `build.sh` removes those activation surfaces so only GNOME Keyring can implement secrets; the wallet daemon and libraries stay for KDE Connect's own wallet use.
 - **Fingerprint:** `fprintd` runs as a D-Bus-activated system service and owns enrollment (`fprintd-enroll`); `fprintd-pam` ships `pam_fprintd.so`. Authselect's `with-fingerprint` feature puts that module in `system-auth`, so `sudo` and polkit (`polkit-1` also includes `system-auth`) can authenticate with the reader. The initial login deliberately stays password-only: Fedora's greetd PAM service includes `system-auth`, PAM serializes modules, and a fingerprint login would leave `pam_gnome_keyring` without the password needed to unlock the login keyring. `/etc/pam.d/greetd` and `/etc/pam.d/login` are therefore generated with `password-auth` (the fingerprint-free counterpart) instead of `system-auth`; `login` is also the PAM service Noctalia's lock screen uses for its password fallback, while Noctalia drives fprintd directly for lock-screen fingerprint. The Noctalia default `[lockscreen] fingerprint = true` ships in `12-gregos-fingerprint.toml` and is seeded into existing homes.
 - **GnuPG:** `dotfiles/gnupg/common.conf` ships `#use-keyboxd`, so gpg keeps the classic `pubring.kbx`. `/etc/skel/.gnupg/common.conf` covers new users, and `gregos-gnupg-config-seed.service` installs the file or comments out an active `use-keyboxd` line in root's and every real user's existing home on each boot. This keeps distroboxes sharing `$HOME` able to verify signatures.
 - **SELinux:** Bazzite runs SELinux in enforcing mode. The snap packages (`snapd-selinux`) and the Nix socket handling above are the image-specific adaptations; do not assume a permissive host.
@@ -224,6 +230,8 @@ The image ships three bootc `kargs.d` drop-ins (plus `40-gregos-nova-gsp.toml` o
 | `40-gregos-nova-gsp.toml` | `nouveau.config=NvGspRm=1`, generated by `build.sh` only for `gregos-nova`. |
 
 zswap replaces Bazzite's zram-generator. The kernel arguments configure it when bootc creates the deployment; `gregos-zswap-setup.service` mirrors any parameter not already present on the kernel command line into `/sys/kernel/zswap` early at boot. No swap device ships, so users provide their own swap file or partition; zswap compresses in front of it.
+
+bootc reconciles `kargs.d` only on deployments it creates. `rpm-ostree upgrade` keeps the booted deployment's command line unchanged, and because the booted image then already contains the new `kargs.d` file, a later bootc upgrade sees identical files and computes an empty diff — the argument would never arrive. `gregos-kargs-apply.timer` covers that path: two minutes after boot it reads the same TOML files, honours `match-architectures`, compares them with `/proc/cmdline`, and stages every missing argument in one `rpm-ostree kargs --append-if-missing` transaction. It preserves machine-local arguments, reports conflicting values for the same key instead of overwriting them, skips a deployment that is already staged, and never reboots by itself; a wall message asks logged-in users to reboot when it stages something.
 
 ## 5. Module map
 
@@ -259,6 +267,7 @@ zswap replaces Bazzite's zram-generator. The kernel arguments configure it when 
 | `system_files/usr/lib/systemd/user/gregos-clamshell.service` | Per-user lid/clamshell/critical-battery daemon under a logind lid inhibitor. |
 | `system_files/usr/lib/systemd/user/niri.service.d/10-gregos-clamshell.conf` | Starts the clamshell service with every niri session, including stale user configs. |
 | `system_files/usr/lib/systemd/system-sleep/50-gregos-sleep-state` | Chooses `s2idle`/`deep` from AC/battery state before every suspend. |
+| `system_files/usr/lib/systemd/system-sleep/55-gregos-usb-wake` | Re-arms USB keyboard/mouse and hub wakeup before every suspend. |
 | `system_files/usr/libexec/gregos/nix-store` | Store initialisation, runtime dirs and legacy Determinate cleanup. |
 | `system_files/usr/libexec/gregos/nix-graphics` | Validates the bundle manifests, removes legacy graphics environment exports, and bind-mounts `/run/opengl-driver{,-32}`. |
 | `system_files/usr/libexec/gregos/clamshell` | Python state machine for lid, clamshell, sleep and critical-battery policy. |
@@ -269,6 +278,8 @@ zswap replaces Bazzite's zram-generator. The kernel arguments configure it when 
 | `system_files/usr/libexec/gregos/noctalia-greeter-render` | greetd wrapper: auto renderer first, pixman fallback; debugging environment overrides. |
 | `system_files/usr/libexec/gregos/noctalia-greeter-setup` | Repairs greeter group membership and initialises `/var/lib/noctalia-greeter`. |
 | `system_files/usr/libexec/gregos/zswap-setup` | Writes unset zswap parameters to sysfs. |
+| `system_files/usr/lib/systemd/system/gregos-kargs-apply.timer` | Runs the kernel-argument reconciler two minutes after boot. |
+| `system_files/usr/libexec/gregos/kargs-apply` | Stages `kargs.d` arguments missing from an rpm-ostree deployment via `rpm-ostree kargs`. |
 
 ### 5.3 System configuration files
 
@@ -285,6 +296,7 @@ zswap replaces Bazzite's zram-generator. The kernel arguments configure it when 
 | `system_files/usr/lib/tmpfiles.d/gregos-nix.conf` | Guarantees `/var/home/nix` and `/var/empty`. |
 | `system_files/usr/lib/tmpfiles.d/gregos-noctalia-greeter.conf` | Guarantees the greeter's state and HOME directories. |
 | `system_files/usr/lib/udev/rules.d/99-gregos-nix-compute.rules` | `uaccess` ACLs for DRM, KFD and NVIDIA devices. |
+| `system_files/usr/lib/udev/rules.d/99-gregos-usb-wake.rules` | Arms USB hubs (class 09) as wake sources so docked input can resume a suspended laptop. |
 | `system_files/etc/nix/nix.custom.conf` | Trusted users, auto-optimise-store and the nix-community cache. |
 | `system_files/etc/systemd/logind.conf.d/10-gregos-lid.conf` | Fallback lid behavior outside the niri session. |
 | `system_files/etc/systemd/logind.conf.d/10-gregos-power-button.conf` | Ignore short power presses, power off on long press. |
@@ -309,7 +321,7 @@ zswap replaces Bazzite's zram-generator. The kernel arguments configure it when 
 
 ### 5.5 Runtime helper responsibilities and functions
 
-- `clamshell` exposes `lid_closed()`, `parse_lid_state()`, `has_lid_switch()`, `on_battery()`, `battery_capacity()`, `external_monitor_connected()`, `niri_outputs()`, `disable_internal_outputs()`, `enable_internal_outputs()`, `desired_mode()`, `sleep_now()`, `emergency_shutdown()`, `handle_critical_battery()` and the `run()` loop. It is deliberately testable with redirected sysfs globs; `build.sh` compiles it and runs both the sleep-state and lid/battery harnesses.
+- `clamshell` exposes `lid_closed()`, `parse_lid_state()`, `has_lid_switch()`, `on_battery()`, `battery_capacity()`, `external_monitor_connected()`, `niri_outputs()`, `disable_internal_outputs()`, `enable_internal_outputs()`, `desired_mode()`, `sleep_now()`, `emergency_shutdown()`, `handle_critical_battery()` and the `run()` loop. It is deliberately testable with redirected sysfs globs; `build.sh` compiles it and runs the sleep-state and lid/battery harnesses, plus the USB wake hook's fake-sysfs test.
 - `nix-graphics` exposes `cleanup_legacy_environment()` and `mount_bundle()`, validates every entry in `libs.list`, unmounts a previous run and makes the bind mounts read-only.
 - `nix-store` removes only `/usr/local/bin` links that point into `/nix`, drops the legacy Determinate default profile when it is the seeded one, creates the runtime directories and calls `nix-store --init`.
 - `niri-config-seed` treats `/home/*` with UID ≥ 1000 as real users, preserves user-edited files, and only replaces the old full config when both it and its Noctalia include match the shipped versions.
@@ -317,6 +329,7 @@ zswap replaces Bazzite's zram-generator. The kernel arguments configure it when 
 - `noctalia-greeter-render` honours `GREGOS_GREETER_RENDERER`, `GREGOS_GREETER_RENDERER_FB`, `GREGOS_GREETER_MAX_ATTEMPTS`, `GREGOS_GREETER_GRACE_SECS` and `NOCTALIA_GREETER_SESSION_BIN`.
 - `home-manager-setup` maps `uname -m` to a Nix system string and accepts `GREGOS_NIX_SYSTEM` as an override; it never rewrites an existing `flake.nix`/`home.nix`.
 - `zswap-setup` exposes `set_param()` and writes only parameters that `/proc/cmdline` does not already set.
+- `kargs-apply` parses `kargs.d` with `tomllib`, honours `match-architectures`, and de-duplicates the declared arguments. It stages only arguments absent from `/proc/cmdline`, reports values that conflict with an existing key instead of fighting them, skips an already-staged deployment, and treats `rpm-ostree` exit 77 (no change) as success.
 
 ## 6. Change placement map
 
@@ -341,7 +354,8 @@ zswap replaces Bazzite's zram-generator. The kernel arguments configure it when 
 3. **`/usr` is immutable at runtime.** Persistent data belongs in `/var`; `tmpfiles.d` recreates directories; systemd units only bridge the two.
 4. **Host drivers for Nix.** The Nix store and its applications use the host GPU stack at `/run/opengl-driver{,-32}`; the host environment is never pointed at the bundles.
 5. **No proprietary NVIDIA in `gregos-nova`.** The build rejects proprietary packages and `libnvidia-*` libraries in either bundle, and keeps `nouveau.config=NvGspRm=1`.
-6. **The session is niri + Noctalia.** KDE Plasma/GNOME, their login managers and their desktop-specific apps are removed; only selected cross-desktop apps (Nautilus, keyring, Disks, Showtime, KDE Connect, etc.) remain.
+6. **The session is niri + Noctalia.** KDE Plasma/GNOME, their login managers and their desktop-specific apps are removed; only selected cross-desktop apps (Nautilus, keyring, Disks, Showtime, KDE Connect, etc.) remain. KDE Connect's hard RPM dependency chain (`kde-cli-tools`/`libkworkspace6`/`plasma-workspace-common` and `kf6-kiconthemes`/`kf6-breeze-icons`/`breeze-icon-theme`) is the only KDE software allowed, and the build removes the Bazzite Plasma leftovers plus the KDE Secret Service activation around it.
 7. **User configuration wins.** Seed only missing files, migrate only byte-identical old defaults, and never overwrite a user's niri/Noctalia/Home Manager/GnuPG files.
 8. **Security-sensitive integrations are explicit.** The PAM-owned keyring, the password-only login PAM services, the render-wrapper greeter, the SELinux-safe Nix socket handling and the snap mount layout are intentional; do not simplify them back to the upstream defaults without verifying the original failure mode.
 9. **Fingerprint stays out of the initial login.** Authselect's `with-fingerprint` is enabled for `system-auth` (sudo/polkit), but greetd and `login` use generated `password-auth` stacks. This preserves keyring unlock and keeps password entry from waiting on `pam_fprintd`; Noctalia's lock screen drives fprintd directly.
+10. **Image kernel arguments reach rpm-ostree-updated systems.** bootc only reconciles `kargs.d` on deployments it creates; `gregos-kargs-apply.timer` stages missing arguments for systems updated with `rpm-ostree upgrade`. Do not remove the timer or helper without replacing that day-2 path.

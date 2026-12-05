@@ -1,0 +1,13 @@
+# gregOS - arm USB hubs as wake sources for docked input devices.
+#
+# USB keyboards and mice normally have their own power/wakeup enabled by the
+# kernel, but a hub in between defaults to disabled. A downstream device's
+# remote-wakeup request cannot reach the host through a disabled hub, so on a
+# lid-closed laptop in a dock only the lid switch could resume it. Enabling
+# wakeup on every hub (class 09, including root hubs) keeps that path armed.
+#
+# Non-input devices keep their own wakeup setting; this rule does not arm a
+# camera, fingerprint reader or network adapter just because it sits on a hub.
+# The system-sleep hook 55-gregos-usb-wake re-asserts the hub and HID wake
+# settings immediately before every suspend, in case they were reset.
+ACTION=="add", SUBSYSTEM=="usb", ENV{DEVTYPE}=="usb_device", ATTR{bDeviceClass}=="09", ATTR{power/wakeup}="enabled"

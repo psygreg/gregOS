@@ -1,6 +1,8 @@
 # gregOS: set up requirements for EasyAntiCheat 2 for Linux:
 # kernel lockdown, kexec and IOMMU. iommu.passthrough=0 is required: enabling
 # the IOMMU is not enough when the kernel is allowed to use the identity domain.
+# bootc applies these when it creates a deployment; gregos-kargs-apply.timer
+# stages them after boot on systems that updated with rpm-ostree instead.
 kargs = [
   "lockdown=integrity",
   "sysctl.kernel.kexec_load_disabled=1",

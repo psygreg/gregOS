@@ -1,0 +1,60 @@
+#!/bin/bash
+# gregOS: arm the USB keyboard/mouse wake path before every suspend.
+#
+# A docked keyboard or mouse can only wake the machine if its whole USB path
+# is armed: the HID device itself, every hub above it, and the root hub. The
+# kernel enables wakeup on HID devices by default and
+# 99-gregos-usb-wake.rules arms hubs at hotplug, but firmware, hub power
+# transitions or a dock re-enumeration can reset those bits. Re-assert them
+# immediately before sleep so a lid-closed laptop can be resumed with the
+# keyboard or mouse instead of only the lid switch.
+#
+# Only keyboard/mouse HID interfaces (boot subclass or keyboard/mouse
+# protocol) and hubs are armed. Cameras, fingerprint readers, audio dongles
+# and network adapters keep whatever wakeup setting they already have.
+
+set -u
+
+phase="${1:-}"
+action="${SYSTEMD_SLEEP_ACTION:-${2:-}}"
+
+[[ "$phase" == "pre" ]] || exit 0
+case "$action" in
+    suspend|hibernate|hybrid-sleep|suspend-after-failed-hibernate|suspend-then-hibernate) ;;
+    *) exit 0 ;;
+esac
+
+usb_devices_glob="/sys/bus/usb/devices/*"
+
+is_hub() {
+    [[ "$(cat "$1/bDeviceClass" 2>/dev/null)" == "09" ]]
+}
+
+has_hid_keyboard_or_mouse() {
+    local interface subclass protocol
+    for interface in "$1"/*/; do
+        [[ -r "${interface}bInterfaceClass" ]] || continue
+        [[ "$(cat "${interface}bInterfaceClass")" == "03" ]] || continue
+        subclass="$(cat "${interface}bInterfaceSubClass" 2>/dev/null)"
+        protocol="$(cat "${interface}bInterfaceProtocol" 2>/dev/null)"
+        if [[ "$subclass" == "01" || "$protocol" == "01" || "$protocol" == "02" ]]; then
+            return 0
+        fi
+    done
+    return 1
+}
+
+armed=0
+# shellcheck disable=SC2086  # intentional glob expansion
+for device in $usb_devices_glob; do
+    [[ -w "$device/power/wakeup" ]] || continue
+    if is_hub "$device" || has_hid_keyboard_or_mouse "$device"; then
+        if [[ "$(cat "$device/power/wakeup" 2>/dev/null)" != "enabled" ]]; then
+            if printf 'enabled\n' > "$device/power/wakeup"; then
+                armed=$((armed + 1))
+            fi
+        fi
+    fi
+done
+
+echo "gregos-usb-wake: armed ${armed} USB wake source(s) before ${action}; lid switch remains available"
