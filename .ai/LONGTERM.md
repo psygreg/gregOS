@@ -3,24 +3,17 @@
 <!-- Project long-term memory read by agent-reflex. Facts are appended automatically and can be edited by hand. -->
 
 ## 2026-12-02 17:48 — session ses_dc82
-- For a detailed map of modules, functions, and application structure, please refer to [ARCHITECTURE.md](ARCHITECTURE.md).
 - It all proceeded as expected, but it seems to have attempted to install jq which a system update shouldn't do, as it's meant to update the system, not install features.
-- This document outlines the mandatory rules and workflow for all AI agents working within this repository.
-- # instead of failing with "command not found" partway through.
-- # First 1KB of /run/media/hdd1/dev/github/linuxtoys/p3/scripts/sysup.sh (file too large to show full content, and no outline available)
 - >>> Curl error (56): Failure when receiving data from the peer for https://mirrors.fedoraproject.org/metalink?repo=updates-released-f45&arch=x86_64 [Recv failure: Connection reset by peer] - https://mirrors.fedoraproject.org/metalink?repo=updates-released-f45&arch=x86_64
 - Custom steps should be employed if needed on top of the core libraries functions to ensure installed features can be later removed cleanly.
 
 ## 2026-12-02 17:59 — session ses_dc82
-- # sysup is also launched directly by the headless updater service.
 - Since the fix removes those calls entirely, I'll assert their absence instead of stubbing them.
 - The shell guardrail blocks scripts that shadow `pkg_install`/`jq` with stub functions.
 
 ## 2026-12-02 18:02 — session ses_dc82
 - I'll remove that dependency and parse the simple version fields with the tools already used in that pipeline.
-- - Confirmed no call to `pkg_install` or `jq` remains in the function.
 - The culprit is line 108: `release_upgrade()` calls `pkg_install jq` just to parse `releases.json`.
-- - `bash -n p3/scripts/sysup.sh` passes; `shellcheck` reports only the pre-existing i18n variable warnings.
 - `pkg_install` is a feature-install helper, which is why the log showed `Packages jq already installed, skipping.` during a pure system update.
 
 ## 2026-12-02 18:08 — session ses_dc82
@@ -28,7 +21,6 @@
 - The old `cd $HOME; sudo rm -rf davincibox` never removed the cached clone and could have deleted an unrelated `~/davincibox`.
 - `check_disk_space` didn't catch it because it checks `$HOME` and `/var` (the real disk), not the tmpfs directory the download actually used.
 - - `dv_atom_in` now calls `prep_tmp_noram` before cloning, so the download/extraction happens in `$HOME/.cache/linuxtoys/tmp` — the same filesystem `check_disk_space` validates.
-- `bash -n` passes, and shellcheck only reports pre-existing warnings.
 - The bug was only in the local OSTree installer.
 - Another bug, this time with Nvidia driver installation and architecture preflight:
 
@@ -54,7 +46,6 @@
 - With no nixpkgs channel and no `nixpkgs` entry in `NIX_PATH`, that import fails exactly as logged:
 
 ## 2026-12-02 18:52 — session ses_dc82
-- The warning is emitted only when the Python helper **actually ran and failed** — a missing `git`/`jq`/`python3` returns silently before that.
 - Flake-based Home Manager configurations were unaffected; only the classic `-f` path was.
 - The nixpkgs error is the already-fixed #1619 issue; this report is from 7.12.10, which predates that commit.
 
@@ -66,11 +57,8 @@
 - Scripts executed: 1/1 | OS: biglinux | linuxtoys 7.12.11 | Interface: GUI | Init: systemd | CPU: Intel(R) Core(TM) i5-10210U CPU @ 1.60GHz | RAM: 11.5 GiB | GPU: Intel Corporation CometLake-U GT2 [UHD Graphics] (rev 02) | Desktop: KDE | Compositor: KWin (Wayland) | Recent scripts: F3 (Fight Flash Fraud) → Atualizar Sistema
 
 ## 2026-12-03 22:55 — session ses_dc1e
-- The files for the remote scripts used in
 - Another bug reported, this time on Linux Mint.
-- # dependencies -- compile python2
 - { is_rocm_capable && pkg_install rocm-comgr rocm-runtime rccl rocalution rocblas rocfft rocm-smi rocsolver rocsparse rocm-device-libs rocminfo rocm-hip hiprand rocm-opencl clinfo && sudo usermod -aG render,video "$USER"; } || true
-- # Rusticl must be installed in the container, not only on its host.
 - move_ /opt/resolve/libs/libgmodule* /opt/resolve/libs/disabled/
 - The old 'cd $HOME; rm -rf davincibox' never
 - Scripts executed: 1/1 | OS: linuxmint 22.3 (Zena) | linuxtoys 7.12.11 | Interface: GUI | Init: systemd | CPU: 12th Gen Intel(R) Core(TM) i5-12450H | RAM: 7.5 GiB | GPU 1: NVIDIA Corporation GA107 [GeForce RTX 2050] (rev a1) | GPU 2: Intel Corporation Alder Lake-P GT1 [UHD Graphics] (rev 0c) | Desktop: X-Cinnamon | Compositor: Muffin
@@ -86,19 +74,14 @@
 - We need to bypass this user input request making it immediately install/update.
 
 ## 2026-12-03 23:42 — session ses_dc1c
-- - All changes must remain **uncommitted** in the working directory.
-- Do not submit code without demonstrable proof of correctness via tests.
-- - **Rust:** Follow Rust best practices (e.g., idiomatic usage, error handling via `Result`).
 - `textual` and `pyte` are vendored in, so any features for the TUI should be compatible with the version shipped with the app.
 - Use type hinting extensively.
-- Agents must adhere to standard best practices for the languages used:
 - - **Valid installation** (`oh-my-zsh.sh` present): updates it in place with the upstream `tools/upgrade.sh` when Git metadata is available, repairs `~/.zshrc`, changes the login shell, and reports success instead of dying.
 
 ## 2026-12-04 00:05 — session ses_dc1c
 - - **Dependencies**: `git` is installed alongside `zsh` since the upstream installer and updater require it.
 - - A behavioral harness covering valid/empty, custom, already-configured, broken, fresh, custom fresh, installer-failure, `ZDOTDIR`, unrelated-directory, and ancestor-path cases is at `/tmp/opencode/test_ohmyz_repair.sh`.
 - Already-configured files are left untouched; an existing `.zshrc.bak` is preserved with a timestamp instead of being clobbered.
-- ### Other remaining issues
 - | 8 | **Resolved.** `pkg_install zsh git` at 44 and post-install `-s`/`-d` check at 175.
 - - **Path safety**: `ZSH`/`ZDOTDIR` are absolutized, and paths equal to `/`, `$HOME`, ancestors of `$HOME`, containing relative components, or placing `.zshrc` inside `$ZSH` are rejected.
 - Do not claim success solely from a textual match.
@@ -106,14 +89,10 @@
 - - A regular file at `$OMZ_DIR` bypasses `omz_dir_is_repairable` entirely because line 149 checks only `-d`; it is moved at 159.
 
 ## 2026-12-04 01:08 — session ses_dc17
-- - All changes must remain **uncommitted** in the working directory.
-- - **Rust:** Follow Rust best practices (e.g., idiomatic usage, error handling via `Result`).
 - - The final link step for the lib test binary (`_catalog_rs-<hash>`) failed because the PyO3 (0.24.2) symbols are unresolved — the Python shared library is not being linked into the test harness.
 - We need to rework the flatpak catalog system to fetch and display apps from all available repositories, linking them correctly on the app page headers, using a specialized icon when available like flathub, verified flathub and flatpark, otherwise using a fallback generic flatpak icon
 
 ## 2026-12-04 02:01 — session ses_dc14
-- - Any sufficiently relevant changes must be reflected in the file.
-- - **Rust:** Follow Rust best practices (e.g., idiomatic usage, error handling via `Result`).
 - - ODRS ratings now use a **star icon + 1–5 dropdown** instead of five clickable stars.
 
 ## 2026-12-04 02:36 — session ses_dc14
@@ -125,33 +104,24 @@
 - The problem was that the aggregate ratings were never used in place of the star marker - that just didn't work - and the new aggregate ratings and review element should be displayed where the current aggregate ratings are, but it's being displayed where the old review elements were.
 
 ## 2026-12-04 03:30 — session ses_dc10
-- - All changes must remain **uncommitted** in the working directory.
-- - **Rust:** Follow Rust best practices (e.g., idiomatic usage, error handling via `Result`).
 - - Warns with BIOS-specific actions when TPM, IOMMU, Secure Boot, or measured boot still need attention.
 - - Hidden on **gregOS** (`!gregos`), plus `!steamos` and `!cachy` because those platforms require their own signed-kernel flows.
-- We need to make a new script for the
 
 ## 2026-12-04 04:05 — session ses_dc0e
-- - **Rust:** Follow Rust best practices (e.g., idiomatic usage, error handling via `Result`).
 - export PKG_CONFIG_PATH
 - Ensure memory safety and performance, and that any new code added or dependency introduced is done so in accordance to Rust 1.75, which is the oldest version we support.
 - Now, we need a package overlay-type fix (like
 - - Uses `$HOME` instead of the old hardcoded `/home/$USER` path.
 
 ## 2026-12-04 05:36 — session ses_dc08
-- - All changes must remain **uncommitted** in the working directory.
-- - **Rust:** Follow Rust best practices (e.g., idiomatic usage, error handling via `Result`).
 - Querying https://repo.radeon.com/amdgpu-install/ for available release versions...
 - Processing triggers for man-db (2.12.0-4build2) ...
 - Considering AMD's installer is not open source, I've decided to just make the script no longer available for Zorin.
 
 ## 2026-12-04 09:43 — session ses_dbfa
-- - Any sufficiently relevant changes must be reflected in the file.
-- - **Rust:** Follow Rust best practices (e.g., idiomatic usage, error handling via `Result`).
 - It should switch to from the existing direct search to fuzzy search if there are no partial or exact matches to the search key.
 
 ## 2026-12-04 11:53 — session ses_dbfa
-- - `cargo check --manifest-path src/catalog-rs/Cargo.toml --tests`
 - - AUR, Homebrew, Nix search: Installation only.
 - Investigated the cause: the first filter menu build was loading the runtime AppStream catalog and scanning every entry payload to discover source metadata.
 - - Standard search: all three filter groups.
@@ -161,8 +131,6 @@
 - - The TUI keeps its terminal-friendly `▾` control because it cannot load GTK icon themes.
 
 ## 2026-12-04 12:14 — session ses_dbfa
-- - Any sufficiently relevant changes must be reflected in the file.
-- - **Rust:** Follow Rust best practices (e.g., idiomatic usage, error handling via `Result`).
 - Now the only thing left to do of this task is still the dynamic search bar size, which still doesn't work.
 
 ## 2026-12-04 12:16 — session ses_dbfa
@@ -191,8 +159,6 @@
 - Just one final adjustment: the filters set should reset when the user leaves the search.
 
 ## 2026-12-04 13:05 — session ses_dbed
-- - All changes must remain **uncommitted** in the working directory.
-- - **Rust:** Follow Rust best practices (e.g., idiomatic usage, error handling via `Result`).
 - I'll start by reading the project guidance and investigating the installed features view.
 
 ## 2026-12-04 13:15 — session ses_dbed
@@ -214,11 +180,7 @@
 - The "Testing Requirement", "Workflow Policy", "Repository Information Upkeep" and "Documentation" sections of @AGENTS.md should stay as they are.
 
 ## 2026-12-04 16:35 — session ses_dbe1
-- Run `bash -n` while editing and `just lint` (shellcheck) / `just format` (shfmt) before finishing; do not introduce new shellcheck findings.
-- - **KDL/TOML/systemd units:** Configuration is code.
-- - **Nix:** The shipped Home Manager templates (`system_files/usr/share/gregos/home-manager/`) and `/etc/nix/nix.custom.conf` are part of the image contract.
-- Quote expansions, validate inputs, handle exit codes correctly, and keep operations idempotent: builds run against a moving base image, so an already-absent package or file must not fail the build.
-- `GTK_IM_MODULE=simple` and `QT_IM_MODULE=compose` must stay in niri's `environment`, `/usr/lib/environment.d/10-gregos-im.conf`, and `/etc/flatpak/overrides/global`.
 - Error: building at STEP "RUN --mount=type=bind,from=ctx,source=/,target=/ctx --mount=type=cache,dst=/var/cache --mount=type=cache,dst=/var/log --mount=type=secret,id=GITHUB_TOKEN --mount=type=tmpfs,dst=/tmp BASE_IMAGE="${BASE_IMAGE}" IMAGE_VARIANT="${IMAGE_VARIANT}" /ctx/build.sh": while running runtime: exit status 1
-- - **Bash:** Shell code must run on the Bash shipped by the supported Bazzite base (Bash 5.2 or newer).
-- Do not write store content beneath the image's `/nix`, and keep `nix-daemon.socket` masked because Fedora's socket unit cannot create its socket inside the SELinux-confined store.
+
+## 2026-12-05 04:59 — session ses_dbb7
+- Here's how the implementation should be:

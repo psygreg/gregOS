@@ -897,9 +897,9 @@ done
 ## applies when it creates or updates this image's deployment:
 ##
 ##   10-gregos-eac2.toml    EasyAntiCheat 2 for Linux baseline: kernel lockdown,
-##                          kexec disabled and IOMMU enabled. These are also
-##                          what EAC looks for, so a deployment without them
-##                          cannot run EAC2 games.
+##                          kexec disabled, IOMMU enabled and passthrough
+##                          disabled. These are also what EAC looks for, so a
+##                          deployment without them cannot run EAC2 games.
 ##   20-gregos-zswap.toml   zswap tuning (see the zswap section above).
 ##   30-gregos-gaming.toml  x86 gaming tweaks (split_lock_detect, UMIP).
 ##
@@ -922,7 +922,7 @@ for kargs_file in 10-gregos-eac2.toml 20-gregos-zswap.toml 30-gregos-gaming.toml
 done
 
 for eac2_karg in lockdown=integrity sysctl.kernel.kexec_load_disabled=1 \
-                 intel_iommu=on amd_iommu=on; do
+                 intel_iommu=on amd_iommu=on iommu.passthrough=0; do
     if ! grep -qF "\"${eac2_karg}\"" /usr/lib/bootc/kargs.d/10-gregos-eac2.toml; then
         echo "EAC2 kernel argument '${eac2_karg}' is missing from /usr/lib/bootc/kargs.d/10-gregos-eac2.toml" >&2
         exit 1
@@ -1280,6 +1280,21 @@ for noctalia_shell_file in /usr/share/gregos/noctalia/11-gregos-shell-defaults.t
     fi
 done
 
+# Lock-screen fingerprint support is another install-if-missing default so
+# existing homes receive it on rebase. Noctalia's GUI state still wins.
+for noctalia_fingerprint_file in /usr/share/gregos/noctalia/12-gregos-fingerprint.toml \
+                                 /etc/skel/.config/noctalia/12-gregos-fingerprint.toml; do
+    if [[ ! -e "${noctalia_fingerprint_file}" ]]; then
+        echo "Noctalia fingerprint defaults file is missing: ${noctalia_fingerprint_file}" >&2
+        exit 1
+    fi
+    if ! sed 's/^[[:space:]]*//' "${noctalia_fingerprint_file}" \
+        | grep -qxF 'fingerprint = true'; then
+        echo "lock-screen fingerprint is not enabled in ${noctalia_fingerprint_file}" >&2
+        exit 1
+    fi
+done
+
 # The image must not pin Niri theme colors: Noctalia's default theme applies
 # until the user picks one, and its niri template writes the colors into the
 # user's own include.
@@ -1583,6 +1598,126 @@ if grep -Eq '^[[:space:]]*use-keyboxd' /usr/share/gregos/gnupg/common.conf; then
     echo "gregOS must ship keyboxd disabled in common.conf" >&2
     exit 1
 fi
+
+### Fingerprint authentication (sudo/polkit and the Noctalia lock screen)
+##
+## fprintd owns enrollment (fprintd-enroll), the reader and the D-Bus service;
+## fprintd.service is D-Bus activated (Type=dbus), so it must not be enabled.
+## fprintd-pam supplies pam_fprintd.so. Fedora's authselect with-fingerprint
+## feature adds pam_fprintd.so to system-auth, the PAM stack behind sudo and
+## polkit-1, so those prompts can use the reader without touching their files.
+##
+## The login services must stay password-only. PAM runs modules serially: while
+## pam_fprintd waits for a finger, a typed password is queued and cannot reach
+## pam_unix (the Noctalia Greeter troubleshooting guide documents this). A
+## fingerprint login would also leave pam_gnome_keyring without a password to
+## unlock the login keyring. Fedora's greetd service includes system-auth for
+## every class, and Noctalia's lock screen authenticates its password fallback
+## through the "login" service while driving fprintd itself over D-Bus.
+## Generate both services from the packaged files with password-auth, which is
+## system-auth without the fingerprint module, keeping the rest of each stack
+## (including greetd's keyring hooks) intact.
+
+dnf5 install -y fprintd fprintd-pam
+
+if ! authselect is-feature-enabled with-fingerprint >/dev/null 2>&1; then
+    authselect enable-feature with-fingerprint --quiet
+fi
+
+# password-auth is the password-only counterpart of system-auth. Refuse to
+# build if a future authselect starts adding the fingerprint module there too,
+# because the generated login services would silently lose their guarantee.
+if grep -q 'pam_fprintd' /etc/pam.d/password-auth; then
+    echo "password-auth unexpectedly contains pam_fprintd; cannot build password-only login services" >&2
+    exit 1
+fi
+
+install_password_only_pam_service() {
+    local service="$1"
+    local source=""
+    local candidate
+    local tmp
+
+    for candidate in "/usr/lib/pam.d/${service}" "/etc/pam.d/${service}"; do
+        if [[ -f "${candidate}" ]]; then
+            source="${candidate}"
+            break
+        fi
+    done
+
+    if [[ -z "${source}" ]]; then
+        echo "PAM service '${service}' is missing from the build root" >&2
+        exit 1
+    fi
+
+    tmp="$(mktemp)"
+    sed 's/system-auth/password-auth/g' "${source}" > "${tmp}"
+    printf '\n# Managed by gregOS: password-only; fingerprint stays on system-auth for sudo/polkit.\n' >> "${tmp}"
+    install -m 0644 "${tmp}" "/etc/pam.d/${service}"
+    rm -f "${tmp}"
+}
+
+install_password_only_pam_service greetd
+install_password_only_pam_service login
+
+if ! authselect is-feature-enabled with-fingerprint >/dev/null 2>&1; then
+    echo "authselect with-fingerprint is not enabled after configuration" >&2
+    exit 1
+fi
+
+if ! grep -Eq 'pam_fprintd\.so([[:space:]]|$)' /etc/pam.d/system-auth; then
+    echo "system-auth does not offer pam_fprintd despite with-fingerprint" >&2
+    exit 1
+fi
+
+if [[ ! -e /usr/lib64/security/pam_fprintd.so ]]; then
+    echo "pam_fprintd.so is missing (fprintd-pam incomplete)" >&2
+    exit 1
+fi
+
+if [[ ! -x /usr/bin/fprintd-enroll ]]; then
+    echo "fprintd-enroll is missing (fprintd incomplete)" >&2
+    exit 1
+fi
+
+if [[ ! -e /usr/share/dbus-1/system-services/net.reactivated.Fprint.service ]]; then
+    echo "fprintd D-Bus activation service is missing" >&2
+    exit 1
+fi
+
+# greetd and the login service (TTY login and Noctalia's lock-screen password
+# fallback) must not contain the fingerprint module or include system-auth.
+for password_only_service in greetd login; do
+    password_only_pam_file="/etc/pam.d/${password_only_service}"
+    if grep -Eq '^[[:space:]]*-?(auth|account|password|session)[[:space:]].*pam_fprintd' \
+        "${password_only_pam_file}"; then
+        echo "PAM service '${password_only_service}' still invokes pam_fprintd" >&2
+        exit 1
+    fi
+    if grep -Eq '^[[:space:]]*-?(auth|account|password|session)[[:space:]].*[[:space:]]system-auth([[:space:]]|$)' \
+        "${password_only_pam_file}"; then
+        echo "PAM service '${password_only_service}' still includes system-auth" >&2
+        exit 1
+    fi
+    if ! grep -Eq '^[[:space:]]*-?(auth|account|password|session)[[:space:]].*[[:space:]]password-auth([[:space:]]|$)' \
+        "${password_only_pam_file}"; then
+        echo "PAM service '${password_only_service}' does not use password-auth" >&2
+        exit 1
+    fi
+done
+
+# sudo and polkit keep including system-auth, which now carries pam_fprintd.
+polkit_pam_file=/etc/pam.d/polkit-1
+if [[ ! -e "${polkit_pam_file}" ]]; then
+    polkit_pam_file=/usr/lib/pam.d/polkit-1
+fi
+for fingerprint_pam_file in /etc/pam.d/sudo "${polkit_pam_file}"; do
+    if ! grep -Eq '^[[:space:]]*auth[[:space:]]+(include|substack)[[:space:]]+system-auth([[:space:]]|$)' \
+        "${fingerprint_pam_file}"; then
+        echo "${fingerprint_pam_file} does not authenticate through system-auth" >&2
+        exit 1
+    fi
+done
 
 ### Login manager: greetd + Noctalia Greeter
 ##
@@ -1982,6 +2117,15 @@ if ! compgen -G "/usr/lib/gregos/nix-graphics/share/vulkan/icd.d/*.json" >/dev/n
     exit 1
 fi
 
+# Nix's libgbm loads its backend from the NixOS-style lib/gbm path. Without it,
+# Chromium/Firefox/Electron applications log MESA-LOADER failures and fall back
+# to software rendering even when the DRI and Vulkan drivers are present.
+if ! grep -qx 'lib/gbm/dri_gbm.so' /usr/lib/gregos/nix-graphics/libs.list \
+    || [[ ! -r /usr/lib/gregos/nix-graphics/lib/gbm/dri_gbm.so ]]; then
+    echo "the host graphics bundle has no lib/gbm/dri_gbm.so" >&2
+    exit 1
+fi
+
 # 32-bit Nix applications (Wine/Proton, 32-bit launchers) need the second
 # bundle. On x86_64 it must exist and carry at least one Vulkan ICD; on other
 # architectures the orchestrator skips it.
@@ -1993,6 +2137,15 @@ if [[ "$(uname -m)" == "x86_64" ]]; then
     if ! compgen -G "/usr/lib/gregos/nix-graphics-32/share/vulkan/icd.d/*.json" >/dev/null; then
         echo "the 32-bit host graphics bundle contains no Vulkan ICD" >&2
         exit 1
+    fi
+    # The i686 Mesa package provides the 32-bit GBM backend on every variant
+    # that ships it. If the host has it, the bundle must expose it too.
+    if [[ -e /usr/lib/gbm/dri_gbm.so || -e /usr/lib32/gbm/dri_gbm.so ]]; then
+        if ! grep -qx 'lib/gbm/dri_gbm.so' /usr/lib/gregos/nix-graphics-32/libs.list \
+            || [[ ! -r /usr/lib/gregos/nix-graphics-32/lib/gbm/dri_gbm.so ]]; then
+            echo "the 32-bit host graphics bundle has no lib/gbm/dri_gbm.so" >&2
+            exit 1
+        fi
     fi
 fi
 

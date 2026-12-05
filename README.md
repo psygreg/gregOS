@@ -57,6 +57,11 @@ environment with a tiling-compositor setup:
   (`gnome-disk-utility`), Showtime (`showtime`), and KDE Connect (`kde-connect`). Nautilus thumbnails
   images via the `glycin-loaders` thumbnailers shipped by the base image (kept through the desktop
   cleanup) and videos via `ffmpegthumbnailer`.
+- **Fingerprint authentication (`fprintd`)** — the reader stack (`fprintd` and `fprintd-pam`) is
+  installed and Fedora's authselect `with-fingerprint` feature is enabled, so `sudo` and polkit prompts
+  can use an enrolled fingerprint. Initial login stays password-only so the keyring unlocks and a
+  password is never queued behind the reader, while Noctalia's lock-screen fingerprint is enabled by
+  default. Enroll with `fprintd-enroll`. See [Fingerprint authentication](#fingerprint-authentication).
 - **No preinstalled game launchers or compatibility tools** — Steam, Lutris and Heroic Games Launcher
   are not shipped, and ProtonPlus/Protontricks are not installed or offered by the image. The host
   graphics stack (gamescope, GPU drivers, 32-bit libraries, the Nix graphics bundles and the Proton/Wine
@@ -361,6 +366,36 @@ keep that plain suspend permanently, mask the unit:
 `systemctl --user mask gregos-clamshell.service`. The session policy needs niri's IPC socket, which
 is why it is a user service and not a system one. Mode changes and failed IPC or sleep calls are
 logged to the user journal (`journalctl --user -u gregos-clamshell`).
+
+# Fingerprint authentication
+
+The image ships `fprintd` (the D-Bus-activated reader daemon plus `fprintd-enroll`) and
+`fprintd-pam`, and enables Fedora authselect's `with-fingerprint` feature. After enrolling a
+fingerprint, it can be used for:
+
+- `sudo` and polkit prompts (including Noctalia's polkit agent), because `system-auth` carries
+  `pam_fprintd`;
+- Noctalia's lock screen, which drives fprintd directly and ships with `[lockscreen] fingerprint = true`
+  in `dotfiles/noctalia/12-gregos-fingerprint.toml` (seeded into existing homes; changes made in
+  Noctalia's Settings still win).
+
+Enroll and manage fingerprints from a terminal:
+
+```bash
+fprintd-enroll          # enroll a finger for the current user
+fprintd-list "$USER"    # list enrolled fingers
+fprintd-delete "$USER"  # remove an enrolled finger
+```
+
+Initial login at the greeter deliberately remains password-only. PAM runs modules serially, so an
+active `pam_fprintd` would queue a typed password until the fingerprint attempt timed out; a
+fingerprint login would also leave `pam_gnome_keyring` without the password needed to unlock the
+login keyring. `/etc/pam.d/greetd` and `/etc/pam.d/login` are generated from Fedora's packaged
+services using `password-auth` (the fingerprint-free counterpart of `system-auth`). The `login`
+service also covers TTY logins and Noctalia's lock-screen password fallback, while Noctalia's
+lock-screen fingerprint uses fprintd directly. At `sudo`/polkit prompts, typing a password while an
+enrolled fingerprint is present may still wait for the fingerprint module to time out, which is the
+standard serialized-PAM behavior of authselect's `with-fingerprint`.
 
 # Credential storage: one supervised GNOME Keyring
 
@@ -711,7 +746,8 @@ The image build runs `build_files/nix-host-graphics.sh`, which builds two bundle
 
 Each bundle:
 
-- collects the host OpenGL/EGL/GLES vendor libraries, DRI drivers, Vulkan ICDs, VA-API/VDPAU drivers,
+- collects the host OpenGL/EGL/GLES vendor libraries, DRI drivers, GBM backends (`lib/gbm/dri_gbm.so`,
+  which Nix's `libgbm` loads from `/run/opengl-driver/lib/gbm`), Vulkan ICDs, VA-API/VDPAU drivers,
   NVIDIA userspace libraries (or Mesa NVK on `gregos-nova`), CUDA interfaces (`libcuda`, NVML,
   NVDEC/NVENC, OptiX), and whichever ROCm/HSA/HIP, Level Zero and OpenCL vendor libraries the base
   image provides for that architecture;
@@ -738,7 +774,7 @@ read-only mounts are visible inside Nix's `buildFHSEnv` wrappers (umu-launcher, 
 Nix-installed Steam). Those wrappers bind `/run` but replace `/usr`, so a symlink farm into
 `/usr/lib/gregos/nix-graphics` would go dead inside them and Proton could not load an EGL/Vulkan driver.
 
-- **OpenGL / Vulkan / video**: host Mesa DRI, Vulkan, VA-API and VDPAU on AMD/Intel; the host NVIDIA
+- **OpenGL / Vulkan / video**: host Mesa DRI and GBM backends, Vulkan, VA-API and VDPAU on AMD/Intel; the host NVIDIA
   userspace stack on the proprietary NVIDIA variants; and host Mesa NVK + Zink on `gregos-nova`.
   Nix applications find both `/run/opengl-driver` and `/run/opengl-driver-32` through their own
   RUNPATH (32-bit Nix builds get `/run/opengl-driver-32`), so no `nixGL` wrapper and no global

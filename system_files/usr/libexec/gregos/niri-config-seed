@@ -52,10 +52,11 @@ for home in /home/*/; do
 
     # Later additions ship as separate default files so this install-if-missing
     # seed reaches existing homes too: the older 10- file is never replaced.
-    # 11- carries the bar, dock and idle defaults; 15- wires the session actions
-    # through niri-resume. Noctalia's GUI overrides in
-    # ~/.local/state/noctalia/settings.toml still win over these defaults.
-    for noctalia_default in 11-gregos-shell-defaults.toml 15-gregos-session-actions.toml; do
+    # 11- carries the bar, dock and idle defaults; 12- enables lock-screen
+    # fingerprint; 15- wires the session actions through niri-resume. Noctalia's
+    # GUI overrides in ~/.local/state/noctalia/settings.toml still win over
+    # these defaults.
+    for noctalia_default in 11-gregos-shell-defaults.toml 12-gregos-fingerprint.toml 15-gregos-session-actions.toml; do
         if [[ ! -e "${home}/.config/noctalia/${noctalia_default}" ]]; then
             [[ -d "${home}/.config" ]] || install -d -m 0700 -o "${uid}" -g "${gid}" "${home}/.config"
             [[ -d "${home}/.config/noctalia" ]] || install -d -m 0755 -o "${uid}" -g "${gid}" "${home}/.config/noctalia"

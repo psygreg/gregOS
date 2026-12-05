@@ -2,10 +2,13 @@
 
 # Build the host graphics/compute driver bundles used by Nix applications.
 #
-# Nixpkgs' libglvnd, Vulkan loader and the NixOS graphics layout expect:
+# Nixpkgs' libglvnd, libgbm, Vulkan loader and the NixOS graphics layout expect:
 #
 #   /run/opengl-driver     64-bit host drivers
 #   /run/opengl-driver-32  32-bit host drivers (on x86_64)
+#
+# libgbm loads its DRI backend from lib/gbm inside those trees, so the bundles
+# carry the host dri_gbm.so alongside the DRI drivers.
 #
 # On NixOS both directories are built from nixpkgs. This image deliberately
 # uses the *host* drivers instead, so they always match the running kernel and
@@ -69,6 +72,7 @@ case "${bits}" in
         rpath="${runtime}/lib:${runtime}/lib/dri:\$ORIGIN"
         lib_dirs=(/usr/lib64 /lib64 /usr/lib /lib)
         dri_dirs=(/usr/lib64/dri /usr/lib/dri)
+        gbm_dirs=(/usr/lib64/gbm /usr/lib/gbm)
         ;;
     32)
         bundle="${bundle_root}/nix-graphics-32"
@@ -77,6 +81,7 @@ case "${bits}" in
         rpath="${runtime}/lib:${runtime}/lib/dri:\$ORIGIN"
         lib_dirs=(/usr/lib/i386-linux-gnu /usr/lib32 /lib32 /usr/lib /lib)
         dri_dirs=(/usr/lib/i386-linux-gnu/dri /usr/lib32/dri /usr/lib/dri)
+        gbm_dirs=(/usr/lib/i386-linux-gnu/gbm /usr/lib32/gbm /usr/lib/gbm /lib/gbm)
         ;;
     *)
         echo "unsupported architecture: ${bits}" >&2
@@ -93,7 +98,7 @@ fi
 image_glibc="$(getconf GNU_LIBC_VERSION 2>/dev/null | awk '{print $2}' || true)"
 
 rm -rf "${bundle}"
-install -d "${bundle}/lib" "${bundle}/lib/dri" "${bundle}/share"
+install -d "${bundle}/lib" "${bundle}/lib/dri" "${bundle}/lib/gbm" "${bundle}/share"
 
 declare -A added=()
 declare -A canonical=()
@@ -230,6 +235,15 @@ done
 
 for dri_dir in "${dri_dirs[@]}"; do
     add_glob "${dri_dir}" lib/dri '*.so'
+done
+
+# Nix's libgbm loads its backend from the NixOS-style lib/gbm directory
+# (GBM_BACKENDS_PATH defaults to /run/opengl-driver/lib/gbm). Without
+# dri_gbm.so, Nix Chromium/Firefox/Electron applications log MESA-LOADER
+# failures and fall back to software rendering even though the DRI drivers and
+# Vulkan ICDs are present.
+for gbm_dir in "${gbm_dirs[@]}"; do
+    add_glob "${gbm_dir}" lib/gbm '*.so*'
 done
 
 if [[ "${bits}" == 64 ]]; then

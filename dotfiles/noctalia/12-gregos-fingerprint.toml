@@ -1,0 +1,14 @@
+# Fingerprint unlock defaults shipped by gregOS.
+#
+# Noctalia's lock screen drives fprintd directly, so it only needs the reader
+# packages and an enrolled fingerprint. This lives in its own file so the boot
+# seeder also reaches existing homes; changes made in Noctalia's Settings are
+# stored in ~/.local/state/noctalia/settings.toml and win over this default.
+#
+# Fingerprint is deliberately absent from the greetd/login PAM stacks: initial
+# login stays password-only so pam_gnome_keyring can unlock the login keyring,
+# and PAM runs modules serially, so a queued password would otherwise wait for
+# pam_fprintd to time out.
+
+[lockscreen]
+fingerprint = true
