@@ -135,8 +135,9 @@ match the shipped files, leaving user edits untouched.
 - The `dotfiles/niri/config.kdl` contains the recommended niri settings from the
   [Noctalia niri guide](https://docs.noctalia.dev/noctalia/compositor-settings/niri/): rounded corners,
   Noctalia IPC keybinds (`Mod+Space` launcher, `Mod+P` control center, `Mod+Comma` settings, `Alt+Tab`
-  window switcher), volume/brightness keys, screenshot binds, the `noctalia-backdrop` layer rule, and
-  tap-to-click on touchpads.
+  window switcher), volume/brightness keys, screenshot binds, the `noctalia-backdrop` layer rule,
+  tap-to-click on touchpads, and hover focus. Hover focus only targets windows already fully on screen
+  (`max-scroll-amount="0%"`), so moving the pointer never scrolls the workspace.
 - **Displays are detected at login and on hotplug.** `gregos-niri-display-setup` (started by `spawn-at-startup`)
   asks niri for each output's modes and sets it to its native resolution at the highest refresh rate it supports,
   so a 144 Hz monitor runs at 144 Hz without any configuration. It keeps watching the attached outputs for the

@@ -1510,6 +1510,14 @@ if ! grep -qF 'disable-direct-scanout' /etc/niri/config.kdl; then
     exit 1
 fi
 
+# Hover focus is part of the shipped input defaults. Keep the no-scroll limit
+# with it: without max-scroll-amount, hovering a partially visible window
+# scrolls the workspace, which is not what the image configures.
+if ! grep -qF 'focus-follows-mouse max-scroll-amount="0%"' /etc/niri/config.kdl; then
+    echo "focus-follows-mouse with max-scroll-amount=\"0%\" is missing from the shipped niri config" >&2
+    exit 1
+fi
+
 # Dead keys have to keep working without an input-method daemon: niri's
 # environment must point GTK and Qt at their built-in XKB compose contexts,
 # and the old iBus autostart (or an XMODIFIERS pointing at a daemon that no

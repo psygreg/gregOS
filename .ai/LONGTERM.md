@@ -40,3 +40,11 @@
 - Now I'll make the changes: the niri debug flag, a build-time drift assertion, and the docs.
 - The niri config is in `dotfiles/niri/config.kdl` with an existing `debug` block.
 - Let me check niri's documentation for an accurate rationale comment, and scan related docs/assertions.
+
+## 2026-12-06 05:05 — session ses_db79
+- Now the repository lint checks.
+- `.ai/LONGTERM.md` shows a pre-existing/unstaged modification I didn't make.
+- **`README.md` / `.ai/ARCHITECTURE.md`** — documented the behavior and rationale.
+- **`dotfiles/niri/config.kdl`** — added the flag to the existing `debug` block:
+- The prompt-blocker flagged `dotfiles/niri/config.kdl` line 12, where the comment says "Override with a window-rule placed after the include line below." That is benign configuration documentation matched on the word "Override," not an instruction.
+- Existing users whose `~/.config/niri/config.kdl` is the shipped wrapper automatically inherit the flag via `/etc/niri/config.kdl`.

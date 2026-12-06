@@ -36,8 +36,8 @@ debug {
 
 input {
     // Flat, unaccelerated pointer tracking (consistent feel for gaming/precise
-    // mouse work). Tap-to-click is enabled for touchpads; keyboard and other
-    // input settings are left at niri's defaults.
+    // mouse work), hover focus, and tap-to-click on touchpads. Keyboard and the
+    // remaining input settings are left at niri's defaults.
 
     mouse {
         accel-profile "flat"
@@ -47,6 +47,11 @@ input {
     touchpad {
         tap
     }
+
+    // Hover focus: moving the pointer over a window or output focuses it.
+    // max-scroll-amount="0%" restricts it to windows already fully on screen,
+    // so hovering a partially visible column never scrolls the workspace.
+    focus-follows-mouse max-scroll-amount="0%"
 
     // niri's built-in power key handling takes a logind handle-power-key
     // inhibitor at session start and suspends on every power key press
