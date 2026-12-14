@@ -2206,8 +2206,17 @@ done
 ## renderers first and retries pinned to pixman so the greeter always comes up.
 ## See the wrapper's header comment for details and override variables.
 
+# greetd defaults source_profile = true, sourcing /etc/profile before its
+# default_session command. The greeter runs as `greeter` in SELinux domain
+# xdm_t, which cannot execute Homebrew under /home, so upstream Bazzite's
+# /etc/profile.d/brew.sh fails with "Permission denied" before the greeter
+# draws. The niri session still gets profiles: its Exec=niri-session re-execs
+# through the user's login shell before starting niri.
 cat > /etc/greetd/config.toml <<'EOF'
 # Managed by gregOS - greetd running the Noctalia greeter
+[general]
+source_profile = false
+
 [terminal]
 vt = 1
 
