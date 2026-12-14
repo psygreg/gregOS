@@ -5,3 +5,5 @@ _build-*/**
 *_chunkah_*
 *_rpm-ostree_*
 __pycache__/
+# Per-task agent memory (ephemeral; recreated by the plugin)
+.ai/SHORTTERM.md

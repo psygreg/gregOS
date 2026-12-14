@@ -1574,8 +1574,9 @@ done
 # The bar, dock and idle defaults are a separate install-if-missing file so
 # existing homes receive them on rebase (10-gregos-defaults.toml is never
 # replaced). Keep the reference top-bar layout and widget settings, the idle
-# timers and the floating, non-reserving dock in both copies. The
-# phone-connect widget is user-installed and must stay out of the image.
+# timers and the floating, non-reserving dock with smart auto-hide in both
+# copies. The phone-connect widget is user-installed and must stay out of the
+# image.
 for noctalia_shell_file in /usr/share/gregos/noctalia/11-gregos-shell-defaults.toml \
                            /etc/skel/.config/noctalia/11-gregos-shell-defaults.toml; do
     if [[ ! -e "${noctalia_shell_file}" ]]; then
@@ -1588,6 +1589,7 @@ for noctalia_shell_file in /usr/share/gregos/noctalia/11-gregos-shell-defaults.t
                          'show_label = false' \
                          'hide_label_when_muted = true' \
                          'reserve_space = false' \
+                         'smart_auto_hide = true' \
                          'timeout = 420' 'timeout = 480' 'timeout = 900'; do
         # Nested TOML tables indent their keys (the idle timeouts are under
         # [idle.behavior.*]), so strip leading whitespace before the exact

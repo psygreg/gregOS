@@ -191,8 +191,9 @@ match the shipped files, leaving user edits untouched.
 - The greeter remembers the last session and user picked; niri is the default session. Noctalia's settings
   app (`Mod+Comma`) manages the shell, and the shipped TOML defaults in `~/.config/noctalia/` enable the
   polkit agent and set up the reference top bar (media in the center, compact network/brightness labels,
-  graphical battery), a dock without reserved screen space, and idle actions that lock after 7 minutes,
-  turn the screen off after 8, and lock + suspend after 15. All of them can be changed in Settings.
+  graphical battery), a smart auto-hiding dock without reserved screen space, and idle actions that
+  lock after 7 minutes, turn the screen off after 8, and lock + suspend after 15. All of them can be
+  changed in Settings.
 - **Dead keys (compose/accented characters) work consistently in all apps** (GTK2/3/4 and Qt) with layouts
   like `us-intl`, through **XKB**: niri owns the keyboard layout and the toolkits compose dead keys and
   Compose sequences from it. Since GTK 4.20 (GNOME 49+), GTK no longer falls back to its built-in handling

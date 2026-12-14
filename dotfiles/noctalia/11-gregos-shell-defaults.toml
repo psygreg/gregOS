@@ -26,11 +26,13 @@ show_label = false
 hide_label_when_muted = true
 
 [dock]
-# Show the dock by default, floating over the bottom of the screen instead of
-# reserving workspace space for it. Everything else stays at Noctalia's stock
-# values; users can change or disable it in Settings > Dock.
+# Show the dock by default, floating over the bottom of the screen without
+# reserving workspace space and with smart auto-hide enabled. Everything else
+# stays at Noctalia's stock values; users can change or disable it in
+# Settings > Dock.
 enabled = true
 reserve_space = false
+smart_auto_hide = true
 
 [idle]
 # Default inactivity timers in seconds: lock after 7 minutes, turn the screen
