@@ -15,6 +15,34 @@ case "${image_variant}" in
         ;;
 esac
 
+### Drop inherited KDE/Qt versionlocks
+##
+## Bazzite's base build runs `dnf versionlock add "qt6-*"` and
+## `"plasma-*"` on its Kinoite images, pinning every Qt6 and Plasma package
+## to the EVR it saw while Bazzite was built. gregOS removes Plasma and
+## re-installs KDE Connect's dependency chain against live Fedora metadata,
+## so those pinned EVRs either disappear or block the Qt update current
+## packages need ("filtered out by exclude filtering"). Only the inherited
+## Qt6/Plasma locks are dropped here; unrelated locks (kernel*, mesa-*,
+## terra-*, zstd, libzstd) are left in place.
+##
+## The file is removed by name, not wholesale, and DNF5's versionlock
+## delete is the supported way to drop individual entries.
+
+if [[ -f /etc/dnf/versionlock.toml ]]; then
+    mapfile -t kde_versionlocks < <(
+        sed -nE 's/^name = "((qt6|plasma)-[^"]*)"$/\1/p' /etc/dnf/versionlock.toml | sort -u
+    )
+    if (( ${#kde_versionlocks[@]} > 0 )); then
+        echo "Dropping ${#kde_versionlocks[@]} inherited KDE/Qt versionlocks..."
+        dnf5 versionlock delete "${kde_versionlocks[@]}" >/dev/null
+        if grep -qE '^name = "(qt6|plasma)-' /etc/dnf/versionlock.toml; then
+            echo "failed to remove inherited KDE/Qt versionlocks" >&2
+            exit 1
+        fi
+    fi
+fi
+
 ### Install packages
 
 # Packages can be installed from any enabled yum repo on the image.
