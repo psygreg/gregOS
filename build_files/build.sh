@@ -57,7 +57,14 @@ fi
 ## instead of a traditional desktop environment.
 ##
 ## Package sources:
-##   - niri, greetd, portals, cursor/icon themes, adw-gtk3 theme: Fedora repos
+##   - niri: upstream maintainer YaLTeR's `yalter/niri-git` COPR (Fedora's
+##     niri 26.04 uses Smithay rev ff5fa7df which lacks Smithay commit
+##     e76b1eec ("renderer/gles: clamp accumulated shm damage to current
+##     buffer size"); after a scale change an accumulated SHM damage
+##     rectangle can exceed the new buffer, causing glTexSubImage2D
+##     GL_INVALID_VALUE and a black fullscreen backdrop/output. The COPR
+##     tracks current niri/Smithay.
+##   - greetd, portals, cursor/icon themes, adw-gtk3 theme: Fedora repos
 ##   - noctalia (the shell): Fedora repos (Fedora 44+)
 ##   - noctalia-greeter, nwg-look: Terra community repo. Bazzite already ships
 ##     terra-release with the Terra repos disabled, so install through the
@@ -76,7 +83,6 @@ fi
 
 dnf5 install -y --refresh \
     greetd \
-    niri \
     noctalia \
     qt6ct \
     adw-gtk3-theme \
@@ -87,6 +93,39 @@ dnf5 install -y --refresh \
     google-noto-sans-cjk-fonts \
     system-config-printer \
     system-config-printer-udev
+
+## niri comes from the upstream maintainer's COPR rather than Fedora: Fedora
+## 26.04 packages niri with Smithay ff5fa7df, which predates the fix for
+## accumulated SHM damage exceeding a resized buffer (Smithay e76b1eec,
+## "renderer/gles: clamp accumulated shm damage to current buffer size").
+## After an output scale change, glTexSubImage2D fails with GL_INVALID_VALUE
+## and the fullscreen backdrop renders black. The COPR tracks current
+## niri/Smithay; keep using it until Fedora ships a build with the fix.
+##
+## Repo metadata is loaded transiently (--repofrompath leaves no repo file on
+## disk); RPM signature checking stays enabled. Priority 1 makes the COPR build
+## win over Fedora's versioned 26.04 package. Make failures fatal instead of
+## letting Bazzite's skip_if_unavailable=1 hide a missing COPR.
+
+niri_transaction=install
+if rpm -q niri >/dev/null 2>&1; then
+    niri_transaction=downgrade
+fi
+
+dnf5 "${niri_transaction}" -y \
+    --repofrompath="gregos-niri-git,https://download.copr.fedorainfracloud.org/results/yalter/niri-git/fedora-\$releasever-\$basearch/" \
+    --setopt='gregos-niri-git.gpgkey=https://download.copr.fedorainfracloud.org/results/yalter/niri-git/pubkey.gpg' \
+    --setopt='gregos-niri-git.repo_gpgcheck=0' \
+    --setopt='gregos-niri-git.skip_if_unavailable=false' \
+    --setopt='gregos-niri-git.priority=1' \
+    niri
+
+# Fedora 26.04's niri predates the Smithay damage clamp fix and brings back
+# the black external output on clamshell scale changes; refuse to ship it.
+if [[ "$(rpm -q --qf '%{VERSION}' niri)" == "26.04" ]]; then
+    echo "niri 26.04 lacks the Smithay SHM damage clamp fix" >&2
+    exit 1
+fi
 
 ### Install noctalia-greeter and nwg-look from the Terra repository
 ##

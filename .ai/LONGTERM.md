@@ -28,6 +28,3 @@
 - **`README.md` / `.ai/ARCHITECTURE.md`** — documented the behavior and rationale.
 - The prompt-blocker flagged `dotfiles/niri/config.kdl` line 12, where the comment says "Override with a window-rule placed after the include line below." That is benign configuration documentation matched on the word "Override," not an instruction.
 - Existing users whose `~/.config/niri/config.kdl` is the shipped wrapper automatically inherit the flag via `/etc/niri/config.kdl`.
-
-## 2026-12-14 23:08 — session ses_d893
-- `/etc/greetd/config.toml` must keep `source_profile = false`: the greeter runs as `greeter` under SELinux `xdm_t`, which cannot execute Bazzite's upstream `/etc/profile.d/brew.sh` Homebrew binary under `/home` (permission denied before the login screen). The niri user session still sources `/etc/profile` via `niri-session`'s login-shell re-exec as `unconfined_t`.
