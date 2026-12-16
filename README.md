@@ -535,6 +535,16 @@ through `rpm-ostree kargs`. It preserves machine-local arguments, reports confli
 overwriting them, leaves an already-staged deployment alone and never reboots by itself. When it has to
 stage something it prints a wall message; a normal reboot applies the arguments.
 
+# Automatic trash cleanup
+A per-user systemd timer `gregos-trash-cleanup.timer` runs daily (with a randomized delay and `Persistent=true`)
+the helper `/usr/libexec/gregos/trash-cleanup` as the logged-in user. The image enables the timer globally in
+`/etc/systemd/user` for all accounts. The helper permanently removes files/directories/symlinks from the
+freedesktop.org XDG Trash (`$XDG_DATA_HOME/Trash`, default `~/.local/share/Trash`) when their
+`.trashinfo` `DeletionDate` is more than 30 days old; malformed/missing dates and newer entries are left
+untouched, and symlinks are removed without following them. Running it immediately is supported with
+`systemctl --user start gregos-trash-cleanup.service`. Deletion is permanent and equivalent to emptying
+the Trash.
+
 # Snap packages
 
 `snapd` is layered on top of Bazzite so snaps can be used alongside Flatpaks, Homebrew and the RPM

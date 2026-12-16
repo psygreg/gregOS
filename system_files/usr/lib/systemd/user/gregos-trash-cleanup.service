@@ -1,0 +1,11 @@
+[Unit]
+Description=Remove gregOS trash entries older than 30 days
+Documentation=https://github.com/psygreg/gregOS
+# Trash belongs to each account, so this runs as a per-user service and honors
+# the user's XDG_DATA_HOME. The image enables the timer globally for all users.
+
+[Service]
+Type=oneshot
+ExecStart=/usr/libexec/gregos/trash-cleanup
+Nice=10
+IOSchedulingClass=idle

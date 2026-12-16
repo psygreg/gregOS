@@ -2086,6 +2086,154 @@ if [[ "$(cat "${usb_wake_test}/usb3/power/wakeup")" != "disabled" ]]; then
     exit 1
 fi
 
+### Automatic trash cleanup
+##
+## Files left in an XDG Trash for more than 30 days are permanently removed by
+## /usr/libexec/gregos/trash-cleanup, run daily as a per-user systemd timer
+## (gregos-trash-cleanup.timer) so it respects each account's XDG_DATA_HOME and
+## permissions. The timer is enabled globally in /etc/systemd/user for all
+## accounts. Only entries whose .trashinfo DeletionDate parses and is older
+## than 30 days are deleted; malformed or newer entries are left untouched.
+
+for trash_cleanup_file in \
+    /usr/libexec/gregos/trash-cleanup \
+    /usr/lib/systemd/user/gregos-trash-cleanup.service \
+    /usr/lib/systemd/user/gregos-trash-cleanup.timer; do
+    if [[ ! -e "${trash_cleanup_file}" ]]; then
+        echo "trash cleanup support file is missing: ${trash_cleanup_file}" >&2
+        exit 1
+    fi
+done
+
+if [[ ! -x /usr/libexec/gregos/trash-cleanup ]]; then
+    echo "trash cleanup helper is not executable" >&2
+    exit 1
+fi
+
+if ! PYTHONPYCACHEPREFIX=/tmp/gregos-pycache \
+    python3 -m py_compile /usr/libexec/gregos/trash-cleanup; then
+    echo "the trash cleanup helper has a Python syntax error" >&2
+    exit 1
+fi
+
+for trash_cleanup_unit_setting in \
+    'Type=oneshot' \
+    'ExecStart=/usr/libexec/gregos/trash-cleanup'; do
+    if ! grep -qxF "${trash_cleanup_unit_setting}" \
+        /usr/lib/systemd/user/gregos-trash-cleanup.service; then
+        echo "'${trash_cleanup_unit_setting}' is missing from gregos-trash-cleanup.service" >&2
+        exit 1
+    fi
+done
+
+for trash_cleanup_timer_setting in \
+    'OnCalendar=daily' \
+    'Persistent=true' \
+    'Unit=gregos-trash-cleanup.service' \
+    'WantedBy=timers.target'; do
+    if ! grep -qxF "${trash_cleanup_timer_setting}" \
+        /usr/lib/systemd/user/gregos-trash-cleanup.timer; then
+        echo "'${trash_cleanup_timer_setting}' is missing from gregos-trash-cleanup.timer" >&2
+        exit 1
+    fi
+done
+
+# Exercise the helper against a throwaway XDG Trash tree in the existing
+# sleep_state_test temp directory (its EXIT trap already cleans it up).
+if ! PYTHONDONTWRITEBYTECODE=1 python3 - /usr/libexec/gregos/trash-cleanup \
+    "${sleep_state_test}/trash" <<'PY'
+import os
+import subprocess
+import sys
+from datetime import datetime, timedelta
+from pathlib import Path
+
+helper = Path(sys.argv[1])
+root = Path(sys.argv[2])
+trash = root / "data" / "Trash"
+files = trash / "files"
+info = trash / "info"
+files.mkdir(parents=True)
+info.mkdir(parents=True)
+now = datetime.now()
+
+
+def add_entry(name, deleted_at=None, *, directory=False, symlink_target=None):
+    target = files / name
+    if directory:
+        target.mkdir()
+        (target / "nested.txt").write_text("nested\n")
+    elif symlink_target is not None:
+        target.symlink_to(symlink_target)
+    else:
+        target.write_text(name + "\n")
+    if deleted_at is not None:
+        (info / f"{name}.trashinfo").write_text(
+            "[Trash Info]\n"
+            f"Path=/home/test/{name}\n"
+            f"DeletionDate={deleted_at.strftime('%Y-%m-%dT%H:%M:%S')}\n"
+        )
+    return target
+
+
+old = now - timedelta(days=31)
+recent = now - timedelta(days=29)
+add_entry("old.txt", old)
+add_entry("old-dir", old, directory=True)
+outside = root / "outside"
+outside.mkdir()
+add_entry("old-link", old, symlink_target=str(outside))
+add_entry("recent.txt", recent)
+add_entry("malformed.txt", old)
+(info / "malformed.txt.trashinfo").write_text(
+    "[Trash Info]\nPath=/home/test/malformed.txt\nDeletionDate=not-a-date\n"
+)
+add_entry("orphan.txt", old)
+(files / "orphan.txt").unlink()
+(files / "no-info.txt").write_text("no info\n")
+
+env = os.environ.copy()
+env["XDG_DATA_HOME"] = str(root / "data")
+subprocess.run([str(helper)], env=env, check=True)
+
+for removed in ("old.txt", "old-dir", "old-link"):
+    if (files / removed).exists() or (files / removed).is_symlink():
+        raise SystemExit(f"expired trash entry was not removed: {removed}")
+    if (info / f"{removed}.trashinfo").exists():
+        raise SystemExit(f"expired trash info was not removed: {removed}")
+if (info / "orphan.txt.trashinfo").exists():
+    raise SystemExit("expired orphan trash info was not removed")
+if not outside.is_dir():
+    raise SystemExit("trash cleanup followed a symlink outside the trash")
+for kept in ("recent.txt", "malformed.txt", "no-info.txt"):
+    if not (files / kept).exists():
+        raise SystemExit(f"trash cleanup removed an entry that must be kept: {kept}")
+for kept_info in ("recent.txt.trashinfo", "malformed.txt.trashinfo"):
+    if not (info / kept_info).exists():
+        raise SystemExit(f"trash cleanup removed info that must be kept: {kept_info}")
+
+# The fallback ~/.local/share/Trash path when XDG_DATA_HOME is unset.
+fallback_home = root / "home"
+fallback_files = fallback_home / ".local" / "share" / "Trash" / "files"
+fallback_info = fallback_home / ".local" / "share" / "Trash" / "info"
+fallback_files.mkdir(parents=True)
+fallback_info.mkdir(parents=True)
+(fallback_files / "old.txt").write_text("old")
+(fallback_info / "old.txt.trashinfo").write_text(
+    "[Trash Info]\nPath=/home/test/old.txt\n"
+    f"DeletionDate={(now - timedelta(days=31)).strftime('%Y-%m-%dT%H:%M:%S')}\n"
+)
+env.pop("XDG_DATA_HOME", None)
+env["HOME"] = str(fallback_home)
+subprocess.run([str(helper)], env=env, check=True)
+if (fallback_files / "old.txt").exists() or (fallback_info / "old.txt.trashinfo").exists():
+    raise SystemExit("trash cleanup ignored the default ~/.local/share/Trash location")
+PY
+then
+    echo "the trash cleanup behavior test failed" >&2
+    exit 1
+fi
+
 ### GnuPG: keep keyboxd disabled
 ##
 ## gpg 2.4.1+ writes an active "use-keyboxd" into ~/.gnupg/common.conf the first
@@ -2276,6 +2424,11 @@ systemctl enable gregos-zswap-setup.service
 systemctl enable gregos-kargs-apply.timer
 if ! systemctl is-enabled gregos-kargs-apply.timer >/dev/null 2>&1; then
     echo "gregos-kargs-apply.timer is not enabled after enablement" >&2
+    exit 1
+fi
+systemctl --global enable gregos-trash-cleanup.timer
+if ! systemctl --global is-enabled gregos-trash-cleanup.timer >/dev/null 2>&1; then
+    echo "gregos-trash-cleanup.timer is not enabled globally after enablement" >&2
     exit 1
 fi
 

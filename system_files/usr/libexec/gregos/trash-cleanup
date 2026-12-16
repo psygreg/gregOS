@@ -1,0 +1,151 @@
+#!/usr/bin/python3
+"""\
+gregOS XDG Trash cleanup
+
+Removes trash entries older than 30 days per the freedesktop.org XDG Trash
+spec. Entries with a DeletionDate older than 30 days are permanently removed.
+Malformed or missing DeletionDate values are skipped; such entries are never
+deleted to avoid accidental data loss.
+"""
+
+from __future__ import annotations
+
+import os
+import shutil
+import stat
+import sys
+from datetime import datetime, timedelta
+from pathlib import Path
+
+
+def trash_directory() -> Path:
+    """Return the current user's XDG Trash directory."""
+
+    xdg_data_home = os.environ.get("XDG_DATA_HOME", "")
+    if xdg_data_home and os.path.isabs(xdg_data_home):
+        return Path(xdg_data_home) / "Trash"
+    return Path.home() / ".local" / "share" / "Trash"
+
+
+def parse_deletion_date(info_path: Path) -> datetime | None:
+    """Parse DeletionDate from the [Trash Info] section of *info_path*.
+
+    Returns a naive local-time ``datetime``, or ``None`` if the value is
+    missing, malformed, or unparseable.
+    """
+    try:
+        content = info_path.read_text(encoding="utf-8")
+    except OSError:
+        return None
+
+    in_info = False
+    for line in content.splitlines():
+        stripped = line.strip()
+        if stripped == "[Trash Info]":
+            in_info = True
+            continue
+        if stripped.startswith("[") and stripped.endswith("]"):
+            in_info = False
+            continue
+        if in_info and stripped.startswith("DeletionDate="):
+            date_str = stripped.split("=", 1)[1].strip()
+            try:
+                return datetime.strptime(date_str, "%Y-%m-%dT%H:%M:%S")
+            except (ValueError, TypeError):
+                return None
+    return None
+
+
+def remove_entry(info_path: Path) -> bool:
+    """Remove a trash entry and its ``.trashinfo`` file.
+
+    Returns ``True`` on success, ``False`` if the entry was skipped or a
+    removal operation failed.  Errors are written to stderr with the
+    ``gregos-trash-cleanup:`` prefix.
+    """
+    name = info_path.name.removesuffix(".trashinfo")
+
+    # Reject empty names, '.' and '..', or names containing a path separator
+    if not name or name in (".", "..") or "/" in name or "\\" in name:
+        return False
+
+    trash_dir = info_path.parent.parent
+    target_path = trash_dir / "files" / name
+
+    # Remove the target file, directory, or symlink without following symlinks
+    try:
+        try:
+            mode = target_path.lstat().st_mode
+        except FileNotFoundError:
+            pass
+        else:
+            if stat.S_ISDIR(mode):
+                shutil.rmtree(target_path)
+            else:
+                target_path.unlink(missing_ok=True)
+        info_path.unlink(missing_ok=True)
+    except OSError as exc:
+        print(
+            f"gregos-trash-cleanup: failed to remove trash entry {name}: {exc}",
+            file=sys.stderr,
+        )
+        return False
+
+    return True
+
+
+def cleanup() -> int:
+    """Clean up trash entries older than 30 days.
+
+    Returns ``0`` if all operations succeeded, ``1`` if any removal failed.
+    Processing continues for other entries after an individual failure.
+    """
+    td = trash_directory()
+    info_dir = td / "info"
+
+    if not info_dir.is_dir():
+        return 0
+
+    any_failed = False
+    now = datetime.now()
+
+    for info_path in sorted(info_dir.glob("*.trashinfo")):
+        # Derive the entry name from the .trashinfo filename
+        name = info_path.name.removesuffix(".trashinfo")
+
+        # Reject empty names, '.' and '..', or names containing a path separator
+        if not name or name in (".", "..") or "/" in name or "\\" in name:
+            continue
+
+        # Never follow a symlinked .trashinfo file.
+        try:
+            if not stat.S_ISREG(info_path.lstat().st_mode):
+                continue
+        except OSError:
+            continue
+
+        # Parse the DeletionDate; skip entries with missing/malformed dates
+        deleted_at = parse_deletion_date(info_path)
+        if deleted_at is None:
+            # Never delete entries with malformed/missing info
+            continue
+
+        # Skip entries not older than 30 days (exactly 30 days or newer is kept)
+        if now - deleted_at <= timedelta(days=30):
+            continue
+
+        # Process the entry whose date is older than 30 days
+        success = remove_entry(info_path)
+        if not success:
+            any_failed = True
+
+    return 1 if any_failed else 0
+
+
+def main() -> int:
+    """Entry point."""
+    return cleanup()
+
+
+if __name__ == "__main__":
+    sys.exit(main())

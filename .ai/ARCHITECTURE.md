@@ -108,6 +108,7 @@ The `Justfile` is the developer and CI entrypoint:
 | Variant configuration | NVIDIA bases get the NVIDIA shader-cache variable and the niri "Limit Free Buffer Pool On Wayland Compositors" application profile; `nova` installs/validates `nvidia-gpu-firmware` + Mesa NVK/Zink and writes `40-gregos-nova-gsp.toml`; all variants get the shader-cache drop-in. |
 | Desktop deployment | Copies `dotfiles/niri` and `dotfiles/noctalia` into `/etc/niri`, `/usr/share/gregos` and `/etc/skel`; validates both niri configs; asserts session-resume, tap-to-click, hover focus, input, Noctalia bar/dock/idle defaults and the absence of theme colors in the shipped Noctalia include. |
 | Power policy | Verifies the clamshell daemon, both sleep hooks, logind fallbacks, UPower drop-in, USB wake rule and niri/unit drop-in; compiles the daemon; runs throwaway tests of the sleep-state hook, the lid/battery parsing and the USB wake hook's device/hub selection. |
+| Trash cleanup | Validates the helper/unit, Python compile check, throwaway behavior test, and global user timer enablement in build.sh. |
 | GnuPG | Copies the keyboxd-disabled `common.conf` into the image and `/etc/skel`; asserts that the shipped file never enables keyboxd. |
 | Fingerprint | Installs `fprintd` + `fprintd-pam`, enables authselect's `with-fingerprint` feature (so `system-auth`, used by sudo/polkit, gets `pam_fprintd`), and generates password-only `/etc/pam.d/greetd` and `/etc/pam.d/login` overrides from the packaged stacks with `system-auth` replaced by `password-auth`. Asserts the module, enrollment tool, D-Bus activation, and that the login services stay fingerprint-free. |
 | Login manager | Writes `/etc/greetd/config.toml` with `source_profile = false` so the greeter never sources `/etc/profile` under `xdm_t`, disables SDDM/plasma-login-manager/GDM, enables `greetd.service`, points `display-manager.service` at it, and enables the niri/GnuPG config-seed, zswap and kargs-reconciliation units. |
@@ -233,6 +234,9 @@ zswap replaces Bazzite's zram-generator. The kernel arguments configure it when 
 
 bootc reconciles `kargs.d` only on deployments it creates. `rpm-ostree upgrade` keeps the booted deployment's command line unchanged, and because the booted image then already contains the new `kargs.d` file, a later bootc upgrade sees identical files and computes an empty diff — the argument would never arrive. `gregos-kargs-apply.timer` covers that path: two minutes after boot it reads the same TOML files, honours `match-architectures`, compares them with `/proc/cmdline`, and stages every missing argument in one `rpm-ostree kargs --append-if-missing` transaction. It preserves machine-local arguments, reports conflicting values for the same key instead of overwriting them, skips a deployment that is already staged, and never reboots by itself; a wall message asks logged-in users to reboot when it stages something.
 
+### 4.8 Automatic trash cleanup
+A per-user daily systemd timer `gregos-trash-cleanup.timer` runs as the logged-in user with a randomized delay and `Persistent=true`, invoking `/usr/libexec/gregos/trash-cleanup`. The helper permanently removes entries from the freedesktop.org XDG Trash (`$XDG_DATA_HOME/Trash`, default `~/.local/share/Trash`) when their `.trashinfo` `DeletionDate` is more than 30 days old. Malformed or missing `DeletionDate` values and newer entries are left untouched. Symlinks are removed without following them. Global enablement is done via `/etc/systemd/user` so all accounts pick up the timer. Running it immediately is supported with `systemctl --user start gregos-trash-cleanup.service`.
+
 ## 5. Module map
 
 ### 5.1 Build, packaging and CI
@@ -280,6 +284,9 @@ bootc reconciles `kargs.d` only on deployments it creates. `rpm-ostree upgrade` 
 | `system_files/usr/libexec/gregos/zswap-setup` | Writes unset zswap parameters to sysfs. |
 | `system_files/usr/lib/systemd/system/gregos-kargs-apply.timer` | Runs the kernel-argument reconciler two minutes after boot. |
 | `system_files/usr/libexec/gregos/kargs-apply` | Stages `kargs.d` arguments missing from an rpm-ostree deployment via `rpm-ostree kargs`. |
+| `system_files/usr/lib/systemd/user/gregos-trash-cleanup.timer` | Per-user daily timer with randomized delay and `Persistent=true` for trash cleanup. |
+| `system_files/usr/lib/systemd/user/gregos-trash-cleanup.service` | Per-user service that runs `/usr/libexec/gregos/trash-cleanup` as the logged-in user. |
+| `system_files/usr/libexec/gregos/trash-cleanup` | Helper that permanently removes old XDG Trash entries (`.trashinfo` DeletionDate > 30 days). |
 
 ### 5.3 System configuration files
 
@@ -330,6 +337,7 @@ bootc reconciles `kargs.d` only on deployments it creates. `rpm-ostree upgrade` 
 - `home-manager-setup` maps `uname -m` to a Nix system string and accepts `GREGOS_NIX_SYSTEM` as an override; it never rewrites an existing `flake.nix`/`home.nix`.
 - `zswap-setup` exposes `set_param()` and writes only parameters that `/proc/cmdline` does not already set.
 - `kargs-apply` parses `kargs.d` with `tomllib`, honours `match-architectures`, and de-duplicates the declared arguments. It stages only arguments absent from `/proc/cmdline`, reports values that conflict with an existing key instead of fighting them, skips an already-staged deployment, and treats `rpm-ostree` exit 77 (no change) as success.
+- `trash-cleanup` resolves the XDG Trash directory (`$XDG_DATA_HOME/Trash`), parses `.trashinfo` `DeletionDate` entries, removes entries older than 30 days (recursively for directories, symlink-safe unlinking for symlinks), cleans up orphaned old `.trashinfo` files, and exits with a non-zero status on failures.
 
 ## 6. Change placement map
 
