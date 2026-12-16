@@ -92,7 +92,8 @@ dnf5 install -y --refresh \
     xdg-desktop-portal-gtk \
     google-noto-sans-cjk-fonts \
     system-config-printer \
-    system-config-printer-udev
+    system-config-printer-udev \
+    gnome-logs
 
 ## niri comes from the upstream maintainer's COPR rather than Fedora: Fedora
 ## 26.04 packages niri with Smithay ff5fa7df, which predates the fix for
