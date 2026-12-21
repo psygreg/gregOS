@@ -816,13 +816,19 @@ Each bundle:
   image provides for that architecture. The VA-API/VDPAU *loaders* (`libva.so`, `libvdpau.so`) are
   deliberately not copied: the Nix application's own copies are patched by nixpkgs to look under
   `/run/opengl-driver{,-32}`, and a host loader here would shadow them through `addDriverRunpath` and
-  search Fedora's driver directories instead;
-- copies their complete ELF dependency closure, excluding glibc itself, and patches every copied ELF
-  with an RPATH pointing at the matching runtime bundle;
+  search Fedora's driver directories instead. `libnvidia-gtk3`, the GTK settings plugin from
+  `nvidia-settings`, is deliberately excluded too: it is not part of the graphics/compute runtime,
+  and bundling it would pull the host GTK/GLib/GIO stack into `/run/opengl-driver/lib`, where Nix
+  applications could load host libraries such as `libgio` and then miss host-only dependencies such
+  as `libmount`.
+- copies their complete ELF dependency closure, excluding only the core glibc SONAMEs by exact name
+  (`libc.so*`, `libm.so*` and `libnss_*`, not every library starting with `libc`/`libm`, so
+  dependencies such as `libmount`, `libcairo` and `libcrypto` are still bundled), and patches every
+  copied ELF with an RPATH pointing at the matching runtime bundle;
 - rewrites Vulkan ICD, EGL vendor, EGL external-platform and OpenCL descriptors to the runtime paths;
 - fails the build if a required `DT_NEEDED` library is missing, if a host driver needs a newer
-  `GLIBC_2.x` symbol version than the image provides, or if a VA-API/VDPAU loader leaks into the
-  manifest.
+  `GLIBC_2.x` symbol version than the image provides, if the `nvidia-settings` GTK plugin leaks into
+  the manifest, or if a VA-API/VDPAU loader leaks into the manifest.
 
 Keeping the host loaders out is what makes hardware encoding work in Nix applications. A Nix binary
 searches `/run/opengl-driver/lib` before its own store paths; if the bundle provided the host

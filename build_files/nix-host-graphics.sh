@@ -161,9 +161,13 @@ add_lib() {
     base="$(basename "${src}")"
     rel="${destdir}/${base}"
 
-    # Container-runtime integration, not a graphics driver; never ship it.
+    # Container-runtime integration, or the nvidia-settings GTK plugin, not
+    # graphics/compute drivers; never ship them. The GTK plugin would pull the
+    # host GTK/GLib/GIO stack into /run/opengl-driver/lib, where Nix apps can
+    # pick it up through addDriverRunpath's LD_LIBRARY_PATH entry and mix host
+    # and Nix libraries (for example host libgio without a matching libmount).
     case "${base}" in
-        libnvidia-container*) return 0 ;;
+        libnvidia-container*|libnvidia-gtk3.so*) return 0 ;;
     esac
 
     # The VA-API/VDPAU *loaders* are not drivers. nixpkgs builds its libva and
@@ -367,7 +371,10 @@ done
 # Fedora's Nix, the application's own glibc for Nix-store programs); everything
 # else is copied so the driver copies never search a host path that could mix
 # a second glibc into a Nix process.
-core_lib_re='^(libc|libm|libpthread|libdl|librt|libutil|libresolv|libanl|libnsl|libmvec|libnss_|ld-linux).*\.so'
+# Match only the core glibc SONAMEs themselves. Prefix matching libc/libm
+# would also skip real dependencies such as libmount, libcairo and libcrypto,
+# leaving Nix applications to mix host libraries into their runtime.
+core_lib_re='^(libc|libm|libpthread|libdl|librt|libutil|libresolv|libanl|libnsl|libmvec)\.so|^libnss_.*\.so|^ld-linux.*\.so'
 loader_lib_re='^(libGL|libEGL|libGLESv1_CM|libGLESv2|libGLX|libGLdispatch|libOpenCL|libvulkan)\.so'
 # The VA-API/VDPAU loaders come from the Nix application's closure. Pulling a
 # host loader in as a driver dependency would shadow that copy and reintroduce
@@ -439,6 +446,14 @@ printf '%s\n' "${libs[@]}" | sort -u > "${bundle}/libs.list"
 if grep -qE '^lib/(libva|libvdpau)[.-]' "${bundle}/libs.list"; then
     echo "host VA-API/VDPAU loaders leaked into the ${bits}-bit graphics bundle:" >&2
     grep -E '^lib/(libva|libvdpau)[.-]' "${bundle}/libs.list" >&2
+    exit 1
+fi
+
+# The nvidia-settings GTK plugin is not part of the runtime bundle; keep it out
+# if a future glob or dependency chain tries to add it back.
+if grep -qE '^lib/libnvidia-gtk3\.so' "${bundle}/libs.list"; then
+    echo "the nvidia-settings GTK plugin leaked into the ${bits}-bit graphics bundle:" >&2
+    grep -E '^lib/libnvidia-gtk3\.so' "${bundle}/libs.list" >&2
     exit 1
 fi
 
