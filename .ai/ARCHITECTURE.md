@@ -107,6 +107,7 @@ The `Justfile` is the developer and CI entrypoint:
 | Integration assertions | Verifies the keyring chain and greetd PAM hooks, the XKB environment drop-ins, the bootc karg files and their rpm-ostree reconciler, the thumbnailers, the desktop package set, and every removed stack. |
 | Variant configuration | NVIDIA bases get the NVIDIA shader-cache variable and the niri "Limit Free Buffer Pool On Wayland Compositors" application profile; `nova` installs/validates `nvidia-gpu-firmware` + Mesa NVK/Zink and writes `40-gregos-nova-gsp.toml`; all variants get the shader-cache drop-in. |
 | Desktop deployment | Copies `dotfiles/niri` and `dotfiles/noctalia` into `/etc/niri`, `/usr/share/gregos` and `/etc/skel`; validates both niri configs; asserts session-resume, tap-to-click, hover focus, input, Noctalia bar/dock/idle defaults and the absence of theme colors in the shipped Noctalia include. |
+| Render-device verification | Exercises `niri-display-setup` against a hermetic multi-GPU fixture matrix (most-displays selection, bridged GPU then non-boot-VGA tie-breaks, eGPU-unplug fallback and by-path/`renderD` fallback); asserts `--prepare` preserves connected output-mode blocks idempotently without niri IPC, and validates the generated display include with `niri validate`. |
 | Power policy | Verifies the clamshell daemon, both sleep hooks, logind fallbacks, UPower drop-in, USB wake rule and niri/unit drop-in; compiles the daemon; runs throwaway tests of the sleep-state hook, the lid/battery parsing and the USB wake hook's device/hub selection. |
 | Trash cleanup | Validates the helper/unit, Python compile check, throwaway behavior test, and global user timer enablement in build.sh. |
 | GnuPG | Copies the keyboxd-disabled `common.conf` into the image and `/etc/skel`; asserts that the shipped file never enables keyboxd. |
@@ -156,11 +157,14 @@ After authentication, `niri.service` starts the user session:
 ```
 niri.service (user)
 ├─ 10-gregos-clamshell.conf → gregos-clamshell.service (systemd-inhibit handle-lid-switch)
+├─ 10-gregos-display.conf → niri-display-setup --prepare (pre-start render-device choice)
 ├─ /usr/libexec/gregos/niri-display-setup (watcher) → ~/.config/niri/gregos-display.kdl
 ├─ xdg-desktop-portal + xdg-desktop-portal-gtk
 ├─ noctalia
 └─ niri-resume restore
 ```
+
+`10-gregos-display.conf` runs `/usr/libexec/gregos/niri-display-setup --prepare` as a failure-tolerant (`-`-prefixed) `ExecStartPre`: the render-device choice is written before niri reads its config, and a detection failure cannot block the session.
 
 ### 4.2 Desktop configuration and session resume
 
@@ -168,6 +172,8 @@ niri.service (user)
 - **Per-user wrapper:** `system_files/usr/share/niri/defaults/config.kdl` is a three-line wrapper that includes `/etc/niri/config.kdl`. It is copied to `/etc/skel/.config/niri/config.kdl` for new accounts. Existing homes get it from `gregos-niri-config-seed.service`; an old full config is replaced only when both it and its Noctalia include are byte-for-byte identical to the shipped files, so user edits survive.
 - **Noctalia defaults:** `dotfiles/noctalia/10-gregos-defaults.toml` enables the polkit agent; `11-gregos-shell-defaults.toml` ships the reference top bar, the floating non-reserving dock with smart auto-hide and the 7/8/15-minute lock/screen-off/lock-and-suspend idle timers; `15-gregos-session-actions.toml` replaces Noctalia's session actions with `niri-resume save-*` commands and their plain fallbacks. Noctalia merges `~/.config/noctalia/*.toml` and stores GUI changes in `~/.local/state/noctalia/settings.toml`, which wins over the shipped defaults.
 - **Displays:** `niri-display-setup` reads `niri msg --json outputs`, picks each output's native resolution at its highest refresh rate, and writes `gregos-display.kdl` only when the content changes. It then keeps running for the session, polling the output list every five seconds (niri's event stream has no output events) and regenerating the include when an output is connected/disconnected or its available modes change, so hotplugged displays are driven correctly. Outputs declared by the user in any other `*.kdl` file are left alone.
+- **Render device:** niri has one global renderer, so the helper picks the GPU driving the most outputs: niri's active outputs in the watcher, connected DRM connectors from sysfs before niri starts. Ties prefer a bridged GPU (`not on_root_bus`) over a root-bus iGPU, then a non-`boot_vga` dGPU. That covers eGPUs (fall back to the iGPU when unplugged), laptop hybrids (iGPU for the internal panel alone, dGPU when it drives an external display) and desktop hybrids. The choice is emitted as `debug.render-drm-device` in `gregos-display.kdl`, using `/dev/dri/by-path/pci-<addr>-render` when present and `/dev/dri/renderDn` otherwise; with no GPU detected the include has no debug block. niri reads the device only at startup and a reload does not switch it, so the watcher includes the chosen device in its change state and the new choice takes effect at the next login.
+- **Pre-start preparation:** `niri-display-setup --prepare` needs no niri IPC: it picks the render device from connected DRM connectors and preserves existing output-mode blocks while filtering them to connectors still present, so repeated runs are idempotent.
 - **Session resume:** `niri-resume` is fetched as a single binary at build time and installed at `/usr/bin/niri-resume`. The Noctalia logout/reboot/shutdown actions, `Mod+Shift+E`, `Ctrl+Alt+Delete` and `XF86PowerOff` run `save-quit`, `save-reboot` or `save-shutdown` before performing the action. The next login's last `spawn-at-startup` entry runs `restore`, which relaunches the recorded command lines and re-places windows by workspace, size, maximized/fullscreen state and position. `niri-resume clear` skips one restore; `niri-resume list` shows what would be saved.
 - **Theming, shader cache and keybinds:** Qt apps use `qt6ct`, GTK apps use `adw-gtk3-theme` with `nwg-look`, the cursor is Adwaita, and the compositor keeps tap-to-click enabled. The shader-cache drop-in caps Mesa's cache (`MESA_SHADER_CACHE_MAX_SIZE=10G`) or the NVIDIA driver's cache (`__GL_SHADER_DISK_CACHE_SIZE`) through `systemd`'s `DefaultEnvironment`.
 
@@ -270,12 +276,13 @@ A per-user daily systemd timer `gregos-trash-cleanup.timer` runs as the logged-i
 | `system_files/usr/lib/systemd/system/var-lib-snapd-snap.mount`, `var-snap.mount` | Self-bind mounts with shared propagation for snapd refreshes and parallel classic snaps. |
 | `system_files/usr/lib/systemd/user/gregos-clamshell.service` | Per-user lid/clamshell/critical-battery daemon under a logind lid inhibitor. |
 | `system_files/usr/lib/systemd/user/niri.service.d/10-gregos-clamshell.conf` | Starts the clamshell service with every niri session, including stale user configs. |
+| `system_files/usr/lib/systemd/user/niri.service.d/10-gregos-display.conf` | Failure-tolerant `ExecStartPre=-/usr/libexec/gregos/niri-display-setup --prepare`, choosing the render device before niri reads its config. |
 | `system_files/usr/lib/systemd/system-sleep/50-gregos-sleep-state` | Chooses `s2idle`/`deep` from AC/battery state before every suspend. |
 | `system_files/usr/lib/systemd/system-sleep/55-gregos-usb-wake` | Re-arms USB keyboard/mouse and hub wakeup before every suspend. |
 | `system_files/usr/libexec/gregos/nix-store` | Store initialisation, runtime dirs and legacy Determinate cleanup. |
 | `system_files/usr/libexec/gregos/nix-graphics` | Validates the bundle manifests, removes legacy graphics environment exports, and bind-mounts `/run/opengl-driver{,-32}`. |
 | `system_files/usr/libexec/gregos/clamshell` | Python state machine for lid, clamshell, sleep and critical-battery policy. |
-| `system_files/usr/libexec/gregos/niri-display-setup` | Generates the native-resolution niri display include and watches for display hotplug. |
+| `system_files/usr/libexec/gregos/niri-display-setup` | Selects the global DRM render device, generates the native-resolution niri display include, prepares it pre-start and watches for display/GPU changes. |
 | `system_files/usr/libexec/gregos/niri-config-seed` | Installs missing defaults and migrates untouched old niri configs. |
 | `system_files/usr/libexec/gregos/gnupg-config-seed` | Enforces keyboxd-disabled `common.conf` in existing homes. |
 | `system_files/usr/libexec/gregos/home-manager-setup` | Seeds the per-user Home Manager flake/home.nix with user, HOME, ref and Nix system. |
@@ -332,7 +339,7 @@ A per-user daily systemd timer `gregos-trash-cleanup.timer` runs as the logged-i
 - `nix-graphics` exposes `cleanup_legacy_environment()` and `mount_bundle()`, validates every entry in `libs.list`, unmounts a previous run and makes the bind mounts read-only.
 - `nix-store` removes only `/usr/local/bin` links that point into `/nix`, drops the legacy Determinate default profile when it is the seeded one, creates the runtime directories and calls `nix-store --init`.
 - `niri-config-seed` treats `/home/*` with UID ≥ 1000 as real users, preserves user-edited files, and only replaces the old full config when both it and its Noctalia include match the shipped versions.
-- `niri-display-setup` exposes `niri_outputs()`, `native_best_mode()`, `user_declared_outputs()`, `render()`, `display_state()`, `write_include()`, `watch()` and `main()`; it skips outputs the user declared in any other `*.kdl` file, rewrites its generated include only when the content changes, and keeps polling for output hotplug after the initial render.
+- `niri-display-setup` exposes `drm_gpus()`, `active_output_names()`, `select_gpu()`, `choose_render_device()`, `current_render_device()`, `output_modes()`, `parse_existing_modes()`, `niri_outputs()`, `native_best_mode()`, `user_declared_outputs()`, `render()`, `display_state()`, `write_include()`, `prepare()`, `watch()` and `main()`. The sysfs helpers enumerate GPUs and match outputs to connectors; `render()`/`write_include()` fold the chosen render device into the include and the watcher's change state; `prepare()` repeats the choice pre-start from connected connectors, preserving existing output-mode blocks without niri IPC. It skips outputs the user declared in any other `*.kdl` file, rewrites its generated include only when the content changes, and keeps polling for output hotplug after the initial render.
 - `noctalia-greeter-render` honours `GREGOS_GREETER_RENDERER`, `GREGOS_GREETER_RENDERER_FB`, `GREGOS_GREETER_MAX_ATTEMPTS`, `GREGOS_GREETER_GRACE_SECS` and `NOCTALIA_GREETER_SESSION_BIN`.
 - `home-manager-setup` maps `uname -m` to a Nix system string and accepts `GREGOS_NIX_SYSTEM` as an override; it never rewrites an existing `flake.nix`/`home.nix`.
 - `zswap-setup` exposes `set_param()` and writes only parameters that `/proc/cmdline` does not already set.

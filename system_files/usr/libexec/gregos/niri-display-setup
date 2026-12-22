@@ -6,6 +6,12 @@
 # its content changes. Outputs already declared in the user's own niri config
 # are left alone.
 #
+# At session start (--prepare, before niri launches) and while watching, the
+# GPU driving the displayed outputs is picked and its DRM render node is added
+# as `debug { render-drm-device "..." }` in this same generated include. Niri
+# reads the render device at startup only: later changes take effect on the
+# next niri launch.
+#
 # niri's event stream does not report output changes, so the output list is
 # polled. A change in the attached outputs or their available modes triggers a
 # rewrite; temporary "niri msg output" mode changes do not.
@@ -16,6 +22,7 @@ import re
 import subprocess
 import sys
 import time
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
@@ -23,6 +30,12 @@ GENERATED = "gregos-display.kdl"
 POLL_SECONDS = 5.0
 OUTPUT_RETRIES = 20
 RETRY_SECONDS = 1.0
+DRM_CLASS = Path("/sys/class/drm")
+DRI_DIR = Path("/dev/dri")
+NON_DISPLAY_CONNECTOR_PREFIXES = ("Writeback", "Virtual")
+MODE_BLOCK_RE = re.compile(
+    r'output\s+"([^"]+)"\s*\{\s*mode\s+"(\d+)x(\d+)@(\d+(?:\.\d+)?)"\s*\}'
+)
 
 
 class NiriUnavailable(RuntimeError):
@@ -74,13 +87,202 @@ def user_declared_outputs(config_dir: Path) -> set[str]:
     return names
 
 
-def render(modes: dict[str, dict[str, Any]], declared: set[str]) -> str:
+def _sysfs_text(path: Path, default: str = "") -> str:
+    try:
+        return path.read_text().strip()
+    except OSError:
+        return default
+
+
+@dataclass(frozen=True)
+class Connector:
+    name: str
+    status: str
+    enabled: bool
+
+
+@dataclass(frozen=True)
+class Gpu:
+    card: str
+    render_node: str
+    render_path: str
+    pci_address: str
+    vendor: str
+    driver: str
+    boot_vga: bool
+    on_root_bus: bool
+    connectors: tuple[Connector, ...]
+
+    @property
+    def connected_outputs(self) -> tuple[str, ...]:
+        return tuple(c.name for c in self.connectors if c.status == "connected")
+
+
+def drm_gpus(drm_class: Path = DRM_CLASS, dri_dir: Path = DRI_DIR) -> list[Gpu]:
+    if not drm_class.is_dir():
+        return []
+
+    cards: dict[Path, str] = {}
+    for entry in drm_class.iterdir():
+        if not re.fullmatch(r"card\d+", entry.name) or not entry.is_dir():
+            continue
+        try:
+            device = (entry / "device").resolve(strict=True)
+        except OSError:
+            continue
+        cards[device] = entry.name
+
+    gpus: list[Gpu] = []
+    for entry in drm_class.iterdir():
+        if not re.fullmatch(r"renderD\d+", entry.name):
+            continue
+        try:
+            pci = (entry / "device").resolve(strict=True)
+        except OSError:
+            continue
+        card = cards.get(pci)
+        if card is None:
+            continue
+
+        pci_address = pci.name
+        vendor = _sysfs_text(pci / "vendor", "unknown") or "unknown"
+        try:
+            driver = (pci / "driver").resolve(strict=True).name
+        except OSError:
+            driver = "unknown"
+        boot_vga = _sysfs_text(pci / "boot_vga") == "1"
+        on_root_bus = pci.parent.name.startswith("pci")
+
+        connectors = []
+        for connector_path in drm_class.glob(f"{card}-*"):
+            name = connector_path.name[len(card) + 1 :]
+            if name.startswith(NON_DISPLAY_CONNECTOR_PREFIXES):
+                continue
+            connectors.append(
+                Connector(
+                    name=name,
+                    status=_sysfs_text(connector_path / "status", "unknown")
+                    or "unknown",
+                    enabled=_sysfs_text(connector_path / "enabled") == "enabled",
+                )
+            )
+        connectors.sort(key=lambda connector: connector.name)
+
+        candidate = dri_dir / "by-path" / f"pci-{pci_address}-render"
+        render_path = str(candidate) if candidate.exists() else str(dri_dir / entry.name)
+        gpus.append(
+            Gpu(
+                card=card,
+                render_node=entry.name,
+                render_path=render_path,
+                pci_address=pci_address,
+                vendor=vendor,
+                driver=driver,
+                boot_vga=boot_vga,
+                on_root_bus=on_root_bus,
+                connectors=tuple(connectors),
+            )
+        )
+
+    gpus.sort(key=lambda gpu: int(gpu.render_node[len("renderD") :]))
+    return gpus
+
+
+def active_output_names(outputs: dict[str, dict[str, Any]]) -> set[str]:
+    return {
+        name
+        for name, output in outputs.items()
+        if output.get("logical") is not None or output.get("current_mode") is not None
+    }
+
+
+def select_gpu(gpus: list[Gpu], active_outputs: set[str] | None = None) -> Gpu | None:
+    if not gpus:
+        return None
+
+    if active_outputs is None:
+        counts = [len(gpu.connected_outputs) for gpu in gpus]
+    else:
+        counts = [
+            sum(1 for c in gpu.connectors if c.name in active_outputs) for gpu in gpus
+        ]
+        if not any(counts):
+            counts = [len(gpu.connected_outputs) for gpu in gpus]
+
+    # Fewest copies first: most displays, then bridged (non-root-bus) GPU,
+    # then non-boot-VGA (normally discrete) GPU, then stable address order.
+    best = min(
+        range(len(gpus)),
+        key=lambda i: (
+            -counts[i],
+            gpus[i].on_root_bus,
+            gpus[i].boot_vga,
+            gpus[i].pci_address,
+            gpus[i].render_node,
+        ),
+    )
+    return gpus[best]
+
+
+def choose_render_device(
+    gpus: list[Gpu], active_outputs: set[str] | None = None
+) -> str | None:
+    gpu = select_gpu(gpus, active_outputs)
+    return gpu.render_path if gpu is not None else None
+
+
+def current_render_device(
+    active_outputs: set[str] | None = None,
+    drm_class: Path = DRM_CLASS,
+    dri_dir: Path = DRI_DIR,
+) -> str | None:
+    try:
+        return choose_render_device(drm_gpus(drm_class, dri_dir), active_outputs)
+    except OSError:
+        return None
+
+
+def output_modes(outputs: dict[str, dict[str, Any]]) -> dict[str, dict[str, Any]]:
+    modes = {}
+    for name, output in outputs.items():
+        mode = native_best_mode(output)
+        if mode is not None:
+            modes[name] = mode
+    return modes
+
+
+def parse_existing_modes(path: Path) -> dict[str, dict[str, Any]]:
+    try:
+        text = path.read_text()
+    except (OSError, UnicodeDecodeError):
+        return {}
+    return {
+        name: {
+            "width": int(width),
+            "height": int(height),
+            "refresh_rate": int(round(float(refresh) * 1000)),
+        }
+        for name, width, height, refresh in MODE_BLOCK_RE.findall(text)
+    }
+
+
+def render(
+    modes: dict[str, dict[str, Any]], declared: set[str], render_path: str | None = None
+) -> str:
     lines = [
         "// Generated by gregos-niri-display-setup at session start and on display changes;",
         "// changes are overwritten.",
+        "// The render device is chosen from connected GPUs.",
         "// Override an output by declaring its `output \"NAME\"` block in config.kdl.",
         "",
     ]
+    if render_path is not None:
+        lines += [
+            "debug {",
+            f'  render-drm-device "{render_path}"',
+            "}",
+            "",
+        ]
     for name in sorted(modes):
         if name in declared:
             continue
@@ -110,22 +312,44 @@ def display_state(
     return tuple(sorted(state))
 
 
-def write_include(config_dir: Path, outputs: dict[str, dict[str, Any]]) -> bool:
-    modes = {}
-    for name, output in outputs.items():
-        mode = native_best_mode(output)
-        if mode is not None:
-            modes[name] = mode
-
-    content = render(modes, user_declared_outputs(config_dir))
+def write_include(
+    config_dir: Path,
+    modes: dict[str, dict[str, Any]],
+    render_path: str | None = None,
+    declared: set[str] | None = None,
+) -> bool:
+    if declared is None:
+        declared = user_declared_outputs(config_dir)
+    content = render(modes, declared, render_path)
+    config_dir.mkdir(parents=True, exist_ok=True)
     target = config_dir / GENERATED
-    if target.exists() and target.read_text() == content:
-        return False
+    try:
+        if target.read_text() == content:
+            return False
+    except OSError:
+        pass
 
     tmp = target.with_suffix(".kdl.tmp")
     tmp.write_text(content)
     os.replace(tmp, target)
     return True
+
+
+def prepare(
+    config_dir: Path, drm_class: Path = DRM_CLASS, dri_dir: Path = DRI_DIR
+) -> bool:
+    existing = parse_existing_modes(config_dir / GENERATED)
+    gpus = drm_gpus(drm_class, dri_dir)
+    if gpus:
+        connected = {name for gpu in gpus for name in gpu.connected_outputs}
+        modes = {name: mode for name, mode in existing.items() if name in connected}
+        render_path = choose_render_device(gpus)
+    else:
+        modes = existing
+        render_path = None
+    return write_include(
+        config_dir, modes, render_path, user_declared_outputs(config_dir)
+    )
 
 
 def watch(config_dir: Path, poll_seconds: float = POLL_SECONDS) -> None:
@@ -143,17 +367,37 @@ def watch(config_dir: Path, poll_seconds: float = POLL_SECONDS) -> None:
             continue
 
         initial = False
-        state = display_state(outputs)
+        render_path = current_render_device(active_output_names(outputs))
+        state = (display_state(outputs), render_path)
         if state != last_state:
-            write_include(config_dir, outputs)
+            write_include(
+                config_dir,
+                output_modes(outputs),
+                render_path,
+                user_declared_outputs(config_dir),
+            )
             last_state = state
         time.sleep(poll_seconds)
 
 
 def main() -> None:
+    args = sys.argv[1:]
     config_dir = Path(os.environ["HOME"]) / ".config" / "niri"
-    config_dir.mkdir(parents=True, exist_ok=True)
 
+    if args == ["--prepare"]:
+        config_dir.mkdir(parents=True, exist_ok=True)
+        try:
+            prepare(config_dir)
+        except OSError as error:
+            print(f"gregos-niri-display-setup: {error}", file=sys.stderr)
+            sys.exit(1)
+        return
+
+    if args:
+        print("usage: gregos-niri-display-setup [--prepare]", file=sys.stderr)
+        sys.exit(2)
+
+    config_dir.mkdir(parents=True, exist_ok=True)
     try:
         watch(config_dir)
     except NiriUnavailable as error:

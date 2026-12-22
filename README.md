@@ -146,6 +146,27 @@ match the shipped files, leaving user edits untouched.
   `~/.config/niri/gregos-display.kdl`, which is regenerated on every login and display change and only rewritten
   when it changes. To override a display, declare `output "NAME" { mode "WIDTHxHEIGHT@REFRESH"; }` in your
   `~/.config/niri/config.kdl`; the setup script leaves that output alone.
+- **Multi-GPU systems render on the GPU that drives the displays.** Niri has one global renderer, so
+  rendering on a different GPU from the one feeding a display costs a cross-GPU copy and shows up as
+  slowness. The detector scans `/sys/class/drm` for GPUs and records the choice as
+  `debug { render-drm-device "..." }` in the same generated `~/.config/niri/gregos-display.kdl` include,
+  preferring `/dev/dri/by-path/pci-<address>-render` (stable across `renderD` renumbering) when
+  available, otherwise `/dev/dri/renderDn`. A `niri.service` user drop-in runs
+  `niri-display-setup --prepare` before niri starts, so the device is in place when the compositor reads
+  its config; it preserves existing output mode blocks, only rewrites on change, and ignores detector
+  failures so startup never blocks.
+
+  Selection is display-aware: the watcher counts active niri outputs per GPU and the pre-start pass
+  counts connected DRM connectors, then favors the GPU driving the most displays, preferring a
+  bridged/discrete GPU over a root-bus iGPU and then a non-`boot_vga` dGPU on ties. Thus laptop eGPUs
+  render when their display is attached, internal-only hybrid laptops stay on the iGPU, and hybrid
+  laptops or desktops switch to the dGPU once it drives external monitors; unplugging an OCuLink eGPU
+  falls back to the iGPU. An attached
+  GPU with no display wired to it does not steal rendering — apps can still use it through PRIME/offload.
+  Niri reads `debug.render-drm-device` only at startup, so a live config reload will not switch the
+  renderer: the watcher keeps updating the include on display/GPU changes for the next login, and after
+  attaching or removing an eGPU re-login or restart (a hot-unplug in a live session can still be unsafe).
+  Output overrides in `config.kdl` work as before.
 - **Direct scanout is disabled** in the shipped niri config (`debug { disable-direct-scanout }`) because
   some fullscreen games ended up capped to the monitor's refresh rate when niri scanned their buffer out
   directly. Compositing every frame lets those games render above the panel's refresh rate, at the cost of

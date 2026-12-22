@@ -1703,6 +1703,311 @@ if ! grep -qE '^[[:space:]]*tap[[:space:]]*$' /etc/niri/config.kdl; then
     exit 1
 fi
 
+### Multi-GPU display setup
+##
+## Choose the GPU driving the most active outputs without depending on the
+## build host's hardware: exercise the helper against throwaway sysfs/DRI trees
+## (including eGPU and hybrid cases), check the generated include is stable and
+## writable, and let niri parse the generated config.
+if [[ ! -x /usr/libexec/gregos/niri-display-setup ]]; then
+    echo "niri-display-setup helper is missing or not executable" >&2
+    exit 1
+fi
+if ! PYTHONDONTWRITEBYTECODE=1 python3 -B -c \
+    'import sys; compile(open(sys.argv[1]).read(), sys.argv[1], "exec")' \
+    /usr/libexec/gregos/niri-display-setup; then
+    echo "niri-display-setup helper has a Python syntax error" >&2
+    exit 1
+fi
+
+display_helper_dropin=/usr/lib/systemd/user/niri.service.d/10-gregos-display.conf
+if [[ ! -e "${display_helper_dropin}" ]]; then
+    echo "niri display preparation drop-in is missing: ${display_helper_dropin}" >&2
+    exit 1
+fi
+display_prepare_exec='ExecStartPre=-/usr/libexec/gregos/niri-display-setup --prepare'
+if ! grep -qF '[Service]' "${display_helper_dropin}" \
+    || ! grep -qF "${display_prepare_exec}" "${display_helper_dropin}"; then
+    echo "niri display preparation drop-in must contain [Service] and '${display_prepare_exec}'" >&2
+    exit 1
+fi
+
+if ! PYTHONDONTWRITEBYTECODE=1 python3 -B - /usr/libexec/gregos/niri-display-setup <<'PY'
+import dataclasses
+import importlib.machinery
+import importlib.util
+import subprocess
+import sys
+import tempfile
+from pathlib import Path
+
+
+def check(condition, message):
+    if not condition:
+        raise SystemExit(message)
+
+
+loader = importlib.machinery.SourceFileLoader("gregos_niri_display_setup", sys.argv[1])
+spec = importlib.util.spec_from_loader(loader.name, loader)
+setup = importlib.util.module_from_spec(spec)
+loader.exec_module(setup)
+
+for symbol in (
+    "DRM_CLASS", "DRI_DIR", "Connector", "Gpu", "drm_gpus",
+    "active_output_names", "select_gpu", "choose_render_device",
+    "current_render_device", "output_modes", "parse_existing_modes",
+    "render", "write_include", "prepare",
+):
+    check(hasattr(setup, symbol), f"niri-display-setup is missing {symbol}")
+for name in ("Connector", "Gpu"):
+    check(dataclasses.is_dataclass(getattr(setup, name)), f"{name} is not a dataclass")
+generated_name = getattr(setup, "GENERATED", "gregos-display.kdl")
+
+
+def connection(name, status="connected", enabled="enabled", modes=("2880x1800",)):
+    return (name, status, enabled, modes)
+
+
+def gpu_spec(alias, address, card, render, vendor, boot_vga, driver,
+             connectors, bridged=False):
+    return dict(
+        alias=alias, address=address, card=card, render=render,
+        vendor=vendor, boot_vga=boot_vga, driver=driver,
+        connectors=connectors, bridged=bridged,
+    )
+
+
+def add_gpu(root, spec, by_path):
+    drm_dir = root / "drm"
+    dri_dir = root / "dri"
+    drm_dir.mkdir(parents=True, exist_ok=True)
+    dri_dir.mkdir(parents=True, exist_ok=True)
+    sysdev = root / "sysdev" / "pci0000:00"
+    parent = sysdev / "0000:00:06.0" if spec["bridged"] else sysdev
+    pci_dir = parent / spec["address"]
+    pci_dir.mkdir(parents=True)
+    (pci_dir / "vendor").write_text(spec["vendor"] + "\n")
+    (pci_dir / "boot_vga").write_text(f"{spec['boot_vga']}\n")
+
+    driver_dir = root / "sysdev" / "bus" / "pci" / "drivers" / spec["driver"]
+    driver_dir.mkdir(parents=True, exist_ok=True)
+    (pci_dir / "driver").symlink_to(driver_dir, target_is_directory=True)
+
+    for node in (f"card{spec['card']}", f"renderD{spec['render']}"):
+        device_dir = drm_dir / node
+        device_dir.mkdir()
+        (device_dir / "device").symlink_to(pci_dir, target_is_directory=True)
+    for name, status, enabled, modes in spec["connectors"]:
+        connector_dir = drm_dir / f"card{spec['card']}-{name}"
+        connector_dir.mkdir()
+        (connector_dir / "status").write_text(status + "\n")
+        (connector_dir / "enabled").write_text(enabled + "\n")
+        (connector_dir / "modes").write_text("".join(mode + "\n" for mode in modes))
+
+    render_node = dri_dir / f"renderD{spec['render']}"
+    render_node.write_text("")
+    if by_path:
+        bypath_dir = dri_dir / "by-path"
+        bypath_dir.mkdir(exist_ok=True)
+        render_node = bypath_dir / f"pci-{spec['address']}-render"
+        render_node.symlink_to(f"../renderD{spec['render']}")
+    return str(render_node)
+
+
+def fixture(base, name, specs, by_path=True):
+    root = base / name
+    root.mkdir()
+    paths = {}
+    for spec in specs:
+        paths[spec["alias"]] = add_gpu(root, spec, by_path)
+    return root / "drm", root / "dri", paths
+
+
+igpu_panel = gpu_spec(
+    alias="igpu", address="0000:00:02.0", card=1, render=128,
+    vendor="0x8086", boot_vga=1, driver="i915",
+    connectors=(connection("eDP-1"),),
+)
+igpu_idle = gpu_spec(
+    alias="igpu", address="0000:00:02.0", card=1, render=128,
+    vendor="0x8086", boot_vga=1, driver="i915",
+    connectors=(connection("eDP-1", "disconnected", "disabled"),),
+)
+egpu_on = gpu_spec(
+    alias="egpu", address="0000:04:00.0", card=0, render=129,
+    vendor="0x10de", boot_vga=0, driver="nvidia",
+    connectors=(connection("HDMI-A-2", modes=("3840x2160",)),), bridged=True,
+)
+dgpu_off = gpu_spec(
+    alias="dgpu", address="0000:04:00.0", card=0, render=129,
+    vendor="0x1002", boot_vga=0, driver="amdgpu",
+    connectors=(connection("HDMI-A-2", "disconnected", "disabled"),), bridged=True,
+)
+dgpu_on = gpu_spec(
+    alias="dgpu", address="0000:04:00.0", card=0, render=129,
+    vendor="0x1002", boot_vga=0, driver="amdgpu",
+    connectors=(connection("HDMI-A-2", modes=("3840x2160",)),), bridged=True,
+)
+desktop_dgpu_off = gpu_spec(
+    alias="dgpu", address="0000:04:00.0", card=0, render=129,
+    vendor="0x1002", boot_vga=0, driver="amdgpu",
+    connectors=(connection("HDMI-A-2", "disconnected", "disabled"),),
+)
+desktop_dgpu_on = gpu_spec(
+    alias="dgpu", address="0000:04:00.0", card=0, render=129,
+    vendor="0x1002", boot_vga=0, driver="amdgpu",
+    connectors=(connection("HDMI-A-2", modes=("3840x2160",)),),
+)
+
+
+def check_pick(label, drm_dir, dri_dir, expected, active_outputs=None):
+    gpus = setup.drm_gpus(drm_class=Path(drm_dir), dri_dir=Path(dri_dir))
+    check(len(gpus) > 0, f"{label}: no GPUs were discovered from the fixture")
+    actual = setup.choose_render_device(gpus, active_outputs=active_outputs)
+    check(actual == expected,
+          f"{label}: chose {actual!r}, expected {expected!r}")
+
+
+with tempfile.TemporaryDirectory(prefix="gregos-display-verify-") as tmp:
+    base = Path(tmp)
+
+    # An eGPU with a connected monitor wins over the boot-VGA internal GPU;
+    # an explicit active output restricts the choice to the GPU driving it.
+    drm_dir, dri_dir, paths = fixture(base, "egpu-laptop", [igpu_panel, egpu_on])
+    check_pick("eGPU laptop without an output hint", drm_dir, dri_dir, paths["egpu"])
+    check_pick("eGPU laptop with HDMI active", drm_dir, dri_dir, paths["egpu"],
+               active_outputs={"HDMI-A-2"})
+    check_pick("eGPU laptop with eDP active", drm_dir, dri_dir, paths["igpu"],
+               active_outputs={"eDP-1"})
+
+    # Without the eGPU the path falls back to the internal GPU; with no by-path
+    # symlink it falls back to the plain render node.
+    drm_dir, dri_dir, paths = fixture(base, "igpu-only", [igpu_panel])
+    check_pick("laptop without an eGPU", drm_dir, dri_dir, paths["igpu"])
+    drm_dir, dri_dir, paths = fixture(base, "no-by-path", [igpu_panel],
+                                      by_path=False)
+    check(not (dri_dir / "by-path").exists(),
+          "the no-by-path fixture unexpectedly has a by-path directory")
+    check(paths["igpu"] == str(dri_dir / "renderD128"),
+          f"plain render-node fallback is wrong: {paths['igpu']}")
+    check_pick("laptop without by-path links", drm_dir, dri_dir, paths["igpu"])
+
+    # A hybrid laptop stays on the iGPU until an external monitor is actually
+    # connected, then uses the dGPU only when that output is active.
+    drm_dir, dri_dir, paths = fixture(base, "hybrid-idle", [igpu_panel, dgpu_off])
+    check_pick("hybrid laptop with no external display", drm_dir, dri_dir,
+               paths["igpu"])
+    drm_dir, dri_dir, paths = fixture(base, "hybrid-active", [igpu_panel, dgpu_on])
+    check_pick("hybrid laptop with both displays", drm_dir, dri_dir, paths["dgpu"])
+    check_pick("hybrid laptop with the panel active", drm_dir, dri_dir,
+               paths["igpu"], active_outputs={"eDP-1"})
+    check_pick("hybrid laptop with HDMI active", drm_dir, dri_dir,
+               paths["dgpu"], active_outputs={"HDMI-A-2"})
+
+    # The same rules apply on a desktop: the GPU with a lit monitor wins, and
+    # an equal display count prefers the non-boot-VGA dGPU over the iGPU.
+    drm_dir, dri_dir, paths = fixture(base, "desktop-panel", [igpu_panel, desktop_dgpu_off])
+    check_pick("desktop hybrid with panel only", drm_dir, dri_dir, paths["igpu"])
+    drm_dir, dri_dir, paths = fixture(base, "desktop-hdmi", [igpu_idle, desktop_dgpu_on])
+    check_pick("desktop hybrid with HDMI only", drm_dir, dri_dir, paths["dgpu"])
+    drm_dir, dri_dir, paths = fixture(base, "desktop-both", [igpu_panel, desktop_dgpu_on])
+    check_pick("desktop hybrid with both monitors", drm_dir, dri_dir, paths["dgpu"])
+
+    # niri marks an output inactive when both of these fields are null; either
+    # non-null field means the output is in use.
+    active_outputs = setup.active_output_names({
+        "eDP-1": {"name": "eDP-1", "logical": None, "current_mode": None},
+        "HDMI-A-2": {"name": "HDMI-A-2", "logical": 7, "current_mode": None},
+        "DP-1": {"name": "DP-1", "logical": None, "current_mode": {"width": 2560}},
+    })
+    check(active_outputs == {"HDMI-A-2", "DP-1"},
+          f"active_output_names misclassified niri outputs: {active_outputs}")
+
+    # Refreshing an old include keeps the still-connected panel's mode,
+    # discards the stale eGPU block and is idempotent.
+    config_dir = base / "prepared-config"
+    config_dir.mkdir()
+    old_include = (
+        "// Generated by gregos-niri-display-setup at session start;\n"
+        "// changes are overwritten.\n"
+        "debug {\n"
+        '    render-drm-device "/dev/dri/by-path/pci-0000:04:00.0-render"\n'
+        "}\n"
+        'output "eDP-1" {\n'
+        '  mode "2880x1800@120.000"\n'
+        "}\n"
+        'output "HDMI-A-2" {\n'
+        '  mode "3840x2160@60.000"\n'
+        "}\n"
+    )
+    include = config_dir / generated_name
+    include.write_text(old_include)
+    drm_dir, dri_dir, paths = fixture(base, "prepare-refresh", [igpu_panel])
+    prepare_args = dict(drm_class=Path(drm_dir), dri_dir=Path(dri_dir))
+    check(setup.prepare(config_dir, **prepare_args) is True,
+          "prepare did not report rewriting a stale display include")
+    prepared = include.read_text()
+    check("debug {" in prepared, "prepare dropped the generated debug block")
+    check(f'render-drm-device "{paths["igpu"]}"' in prepared,
+          "prepare did not select the refreshed render device")
+    check("pci-0000:04:00.0-render" not in prepared,
+          "prepare left the stale eGPU render device behind")
+    check('mode "2880x1800@120.000"' in prepared,
+          "prepare lost the mode of the still-connected panel")
+    check('output "HDMI-A-2"' not in prepared,
+          "prepare kept a mode for a disconnected connector")
+    check(setup.prepare(config_dir, **prepare_args) is False,
+          "a second prepare rewrote an unchanged display include")
+    check(include.read_text() == prepared,
+          "a second prepare changed the generated display include")
+
+    # A first-run include with no prior file still records the render device;
+    # output mode blocks start once the compositor reports them.
+    fresh_config = base / "fresh-config"
+    fresh_config.mkdir()
+    drm_dir, dri_dir, paths = fixture(base, "prepare-fresh", [igpu_panel])
+    setup.prepare(fresh_config, drm_class=Path(drm_dir), dri_dir=Path(dri_dir))
+    fresh = (fresh_config / generated_name).read_text()
+    check(f'render-drm-device "{paths["igpu"]}"' in fresh,
+          "first-run prepare wrote no render device")
+    check('output "eDP-1"' not in fresh,
+          "first-run prepare invented an output mode without compositor state")
+
+    # Both the freshly rendered include and the prepared include must parse in
+    # a complete niri config, alongside the shipped debug section.
+    rendered = setup.render(
+        {
+            "eDP-1": {"width": 2880, "height": 1800, "refresh_rate": 120000},
+            "HDMI-A-2": {"width": 3840, "height": 2160, "refresh_rate": 60000},
+        },
+        set(),
+        render_path="/dev/dri/by-path/pci-0000:04:00.0-render",
+    )
+    check('render-drm-device "/dev/dri/by-path/pci-0000:04:00.0-render"' in rendered,
+          "render omitted the selected render device")
+    rendered_include = base / "rendered.kdl"
+    rendered_include.write_text(rendered)
+    for label, path in (("rendered", rendered_include), ("prepared", include)):
+        wrapper = base / f"{label}-niri.kdl"
+        wrapper.write_text(
+            f'include "{path}"\n\n'
+            "debug {\n"
+            "    disable-direct-scanout\n"
+            "}\n"
+        )
+        validated = subprocess.run(["niri", "validate", "-c", str(wrapper)],
+                                   capture_output=True, text=True)
+        check(validated.returncode == 0,
+              f"niri validate rejected the {label} display include\n"
+              f"stdout:\n{validated.stdout}\nstderr:\n{validated.stderr}")
+PY
+then
+    echo "multi-GPU display verification failed" >&2
+    exit 1
+fi
+
+echo "Multi-GPU render device detection verified"
+
 ### Laptop lid, clamshell mode, sleep states and critical battery
 ##
 ## The image ships eight pieces for laptop power behavior:

@@ -17,10 +17,11 @@ window-rule {
   default-window-height { proportion 0.6388889; }
 }
 
-// Per-display settings (native resolution at the highest refresh rate),
-// generated at session start and refreshed when displays are connected or
-// disconnected by gregos-niri-display-setup. Optional: niri starts normally
-// until the file exists.
+// Generated include: per-output native/highest-refresh mode settings and
+// multi-GPU debug.render-drm-device selection. Written before niri starts at
+// session start by niri-display-setup --prepare; refreshed by the display
+// watcher on display/GPU changes. niri reads the render device only at startup,
+// so a GPU change takes effect next session. Optional: niri starts without it.
 include optional=true "~/.config/niri/gregos-display.kdl"
 
 debug {
