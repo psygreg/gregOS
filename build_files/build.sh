@@ -2041,9 +2041,11 @@ echo "Multi-GPU render device detection verified"
 ##       niri IPC, which needs the session socket. The unit wraps the daemon in
 ##       "systemd-inhibit --what=handle-lid-switch --mode=block" so logind
 ##       leaves lid events to the daemon instead of suspending in parallel.
-##       Type=notify with NotifyAccess=all makes systemd wait for READY=1, sent
-##       only after the inhibitor is acquired, so an early lid close during niri
-##       startup cannot suspend before the daemon owns the switch. The niri
+##       Type=notify with NotifyAccess=all makes systemd wait for READY=1 only
+##       after the inhibitor is acquired, so an early lid close during niri
+##       startup cannot suspend before the daemon owns the switch. Because
+##       systemd-inhibit strips NOTIFY_SOCKET from the child environment,
+##       ExecStart passes "--notify-socket %t/systemd/notify" explicitly. The niri
 ##       environment condition (XDG_CURRENT_DESKTOP=niri) keeps it out of other
 ##       desktops; WantedBy=default.target and the global enable start it at the
 ##       first niri login.
@@ -2150,6 +2152,7 @@ done
 
 for clamshell_unit_setting in \
     'ExecStart=systemd-inhibit --what=handle-lid-switch' \
+    '--notify-socket %t/systemd/notify' \
     '--mode=block' \
     'Type=notify' \
     'NotifyAccess=all' \
@@ -2374,20 +2377,26 @@ if module.desired_mode(True, False, True) is not module.Mode.CLAMSHELL:
 if module.desired_mode(True, True, True) is not module.Mode.SLEEP:
     raise SystemExit("lid closed on battery must sleep")
 
-# The daemon must notify systemd only after startup reaches the daemon (the
-# enclosing systemd-inhibit has already acquired the lid lock by then).
+# The unit passes the notification socket explicitly because systemd-inhibit
+# strips NOTIFY_SOCKET from the child environment. The daemon still notifies
+# systemd only after startup reaches it (the inhibit has acquired the lid lock).
 notify_path = Path(sys.argv[2]) / "notify.sock"
 if notify_path.exists():
     notify_path.unlink()
 server = socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM)
 server.bind(str(notify_path))
 server.settimeout(2)
-os.environ["NOTIFY_SOCKET"] = str(notify_path)
-module.notify_ready()
+os.environ.pop("NOTIFY_SOCKET", None)
+if module.parse_notify_socket(
+    ["--notify-socket", str(notify_path)]
+) != str(notify_path):
+    raise SystemExit("--notify-socket did not produce the notify address")
+if module.parse_notify_socket([]) is not None:
+    raise SystemExit("no --notify-socket argument must yield no notify address")
+module.notify_ready(str(notify_path))
 if server.recv(64) != b"READY=1\n":
     raise SystemExit("clamshell did not send READY=1 to systemd")
 server.close()
-os.environ.pop("NOTIFY_SOCKET", None)
 
 # Simulate the startup sleep decision with a virtual clock. This proves a
 # slow eGPU/OCuLink display is waited for, a critical battery is handled

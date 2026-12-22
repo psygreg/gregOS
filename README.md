@@ -311,7 +311,9 @@ The mouse-wheel binds use a 150 ms cooldown so one scroll step doesn't move seve
 
 A laptop lid closes into one of three paths, implemented by `gregos-clamshell`, a systemd user service
 started early with the niri session. The unit holds a logind `handle-lid-switch` block inhibitor via
-`systemd-inhibit` and is `Type=notify`: its `READY=1` is sent only after the inhibitor is in place,
+`systemd-inhibit` and is `Type=notify`. Because `systemd-inhibit` strips `NOTIFY_SOCKET` from the child
+environment, the unit passes the user manager notification socket explicitly as
+`--notify-socket %t/systemd/notify`, and sends `READY=1` there only after the inhibitor is in place,
 so niri waits for the lid policy instead of racing it:
 
 - **On battery** — the machine hibernates when logind reports hibernation as available
@@ -428,7 +430,9 @@ available.
 
 While the session runs, the daemon holds a logind `handle-lid-switch` block inhibitor, so logind does
 not apply its own action in parallel. `systemd-inhibit` acquires the inhibitor before spawning the
-daemon. The unit is globally enabled early on `default.target` with
+daemon but strips `NOTIFY_SOCKET` from the child environment, so the unit passes the socket
+explicitly as `--notify-socket %t/systemd/notify` for the daemon's `READY=1` once the inhibitor is held.
+The unit is globally enabled early on `default.target` with
 `ConditionEnvironment=XDG_CURRENT_DESKTOP=niri`, and the drop-in on `niri.service`
 (`/usr/lib/systemd/user/niri.service.d/10-gregos-clamshell.conf`) still declares it `Wanted=`/`After=`
 so the session waits for `READY=1` instead of assuming the inhibitor is held. This closes the boot

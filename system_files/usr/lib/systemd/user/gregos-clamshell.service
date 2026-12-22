@@ -14,12 +14,15 @@ PartOf=niri.service
 [Service]
 Type=notify
 NotifyAccess=all
-# Type=notify + NotifyAccess=all let niri wait for READY=1 from the Python child
-# of systemd-inhibit, i.e. until the handle-lid-switch inhibitor is really held.
+# Type=notify + NotifyAccess=all make niri wait for READY=1 from the Python
+# child only after systemd-inhibit holds the handle-lid-switch inhibitor, so
+# logind ignores lid events before the compositor starts. systemd-inhibit scrubs
+# NOTIFY_SOCKET from the child environment, so the readiness socket is passed
+# explicitly on the ExecStart line below.
 # The inhibitor makes systemd-logind ignore lid events while the daemon runs.
 # 10-gregos-lid.conf pins logind's fallback action for when the daemon is not
 # running (greeter, TTY, non-niri session, or the service stopped by hand).
-ExecStart=systemd-inhibit --what=handle-lid-switch --mode=block --who="gregOS clamshell mode" --why="Handle the laptop lid in the niri session" /usr/libexec/gregos/clamshell
+ExecStart=systemd-inhibit --what=handle-lid-switch --mode=block --who="gregOS clamshell mode" --why="Handle the laptop lid in the niri session" /usr/libexec/gregos/clamshell --notify-socket %t/systemd/notify
 Restart=on-failure
 RestartSec=2
 

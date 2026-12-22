@@ -3,10 +3,12 @@
 #
 # Runs as a systemd user service inside the niri session
 # (system_files/usr/lib/systemd/user/gregos-clamshell.service), started by the
-# shipped niri.service drop-in. The unit is Type=notify around
-# "systemd-inhibit --what=handle-lid-switch --mode=block": the inhibit lock is
-# held before this daemon starts, and the daemon signals READY=1 as its first
-# action, so logind cannot suspend during startup. While it runs, this daemon
+# shipped niri.service drop-in. The unit wraps Type=notify around
+# "systemd-inhibit --what=handle-lid-switch --mode=block". systemd-inhibit strips
+# NOTIFY_SOCKET from its child environment, so the unit passes
+# --notify-socket %t/systemd/notify explicitly and this daemon signals READY=1
+# as its first action. The inhibit lock is held before the daemon starts, so
+# logind cannot suspend during startup. While it runs, this daemon
 # is the session's single lid handler; everything it cannot handle (the greeter,
 # a TTY, the service stopped by the user) falls back to logind's plain suspend
 # from /etc/systemd/logind.conf.d/10-gregos-lid.conf.
@@ -60,6 +62,7 @@ import os
 import signal
 import socket
 import subprocess
+import sys
 import time
 from enum import Enum
 from pathlib import Path
@@ -93,8 +96,9 @@ def log(message):
     print(f"gregos-clamshell: {message}", flush=True)
 
 
-def notify_ready():
-    address = os.environ.get("NOTIFY_SOCKET")
+def notify_ready(address=None):
+    if address is None:
+        address = os.environ.get("NOTIFY_SOCKET")
     if not address:
         return
     if address.startswith("@"):
@@ -105,6 +109,17 @@ def notify_ready():
             sock.sendall(b"READY=1\n")
     except OSError as error:
         log(f"could not notify systemd readiness: {error}")
+
+
+def parse_notify_socket(arguments):
+    if not arguments:
+        return None
+    if len(arguments) == 2 and arguments[0] == "--notify-socket":
+        return arguments[1]
+    raise SystemExit(
+        f"unexpected arguments: {' '.join(arguments)}; "
+        "expected --notify-socket PATH"
+    )
 
 
 def read_text(path):
@@ -657,7 +672,7 @@ def run():
 def main():
     signal.signal(signal.SIGTERM, request_stop)
     signal.signal(signal.SIGINT, request_stop)
-    notify_ready()
+    notify_ready(parse_notify_socket(sys.argv[1:]))
     try:
         run()
     except SystemExit:
