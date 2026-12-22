@@ -14,5 +14,5 @@ kargs = [
   # for UMIP and take a degraded path on UMIP-capable CPUs (reported for
   # Monster Hunter Wilds). Tradeoff: userland loses the SGDT/SIDT
   # kernel-address-leak protection UMIP provides.
-  "clearcpuid=umip",
+  # "clearcpuid=umip",
 ]
