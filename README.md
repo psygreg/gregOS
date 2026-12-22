@@ -310,7 +310,9 @@ The mouse-wheel binds use a 150 ms cooldown so one scroll step doesn't move seve
 ## Laptop lid and clamshell mode
 
 A laptop lid closes into one of three paths, implemented by `gregos-clamshell`, a systemd user service
-started with the niri session:
+started early with the niri session. The unit holds a logind `handle-lid-switch` block inhibitor via
+`systemd-inhibit` and is `Type=notify`: its `READY=1` is sent only after the inhibitor is in place,
+so niri waits for the lid policy instead of racing it:
 
 - **On battery** — the machine hibernates when logind reports hibernation as available
   (`CanHibernate`), and suspends otherwise. This applies even with an external display attached:
@@ -328,6 +330,18 @@ started with the niri session:
   machine after the configured timeout. What is fixed here is resume — the USB keyboard/mouse path
   is kept armed so the suspended machine can be woken with a key press or a mouse click even with
   the lid shut.
+
+External displays are detected from DRM connectors on every GPU — integrated and discrete laptop
+GPUs, attached eGPUs/OCuLink enclosures and hybrid desktop connectors — and cross-checked with
+niri's active external outputs (a logical or current mode means niri is really driving the display).
+That covers slow or secondary GPU connectors that a single-GPU scan would miss. When the lid is
+closed on AC and no external display has appeared yet, the daemon waits for niri outputs and then
+allows a 20 s display settle window (capped at 60 s from startup) before taking the "no external
+display" suspend path; a lid-closed-on-battery start keeps a short 10 s startup grace, and a
+lid-closed resume from suspend/hibernate allows 20 s of settling if clamshell had been active. An
+external display skips the wait and enters clamshell immediately, while the critical-battery
+watchdog is evaluated during startup instead of being delayed by a fixed sleep.
+
 - **USB wake with the lid shut** — `/usr/lib/udev/rules.d/99-gregos-usb-wake.rules` enables
   `power/wakeup` on USB hubs (class 09, including root hubs) at hotplug, and the pre-sleep hook
   `/usr/lib/systemd/system-sleep/55-gregos-usb-wake` re-arms HID keyboards/mice and every hub above
@@ -412,16 +426,21 @@ not automatically become hibernate; use a Noctalia custom idle command that runs
 `systemctl hibernate` if that is wanted, or close the lid, which does hibernate on battery when
 available.
 
-While the niri session runs, the daemon holds a logind `handle-lid-switch` block inhibitor, so logind
-does not apply its own action in parallel. It is started by a drop-in on `niri.service`
-(`/usr/lib/systemd/user/niri.service.d/10-gregos-clamshell.conf`), so every niri session gets the
-policy regardless of the user's niri config. Outside that session (the Noctalia greeter, a TTY, a
-non-niri session, or `systemctl --user stop gregos-clamshell`) logind handles the lid with the
-fallback pinned in `/etc/systemd/logind.conf.d/10-gregos-lid.conf`: suspend on every lid close. To
-keep that plain suspend permanently, mask the unit:
-`systemctl --user mask gregos-clamshell.service`. The session policy needs niri's IPC socket, which
-is why it is a user service and not a system one. Mode changes and failed IPC or sleep calls are
-logged to the user journal (`journalctl --user -u gregos-clamshell`).
+While the session runs, the daemon holds a logind `handle-lid-switch` block inhibitor, so logind does
+not apply its own action in parallel. `systemd-inhibit` acquires the inhibitor before spawning the
+daemon. The unit is globally enabled early on `default.target` with
+`ConditionEnvironment=XDG_CURRENT_DESKTOP=niri`, and the drop-in on `niri.service`
+(`/usr/lib/systemd/user/niri.service.d/10-gregos-clamshell.conf`) still declares it `Wanted=`/`After=`
+so the session waits for `READY=1` instead of assuming the inhibitor is held. This closes the boot
+race where logind's lid holdoff expired right after login and suspended the machine before the unit
+had taken the inhibitor. `/etc/systemd/logind.conf.d/10-gregos-lid.conf` also sets
+`HoldoffTimeoutSec=60s`, giving slow boot, login and GPU probing time to finish; outside niri,
+logind's fallback is still suspend on lid close after that holdoff. Outside the condition (the
+Noctalia greeter, a TTY, a non-niri session, or `systemctl --user stop gregos-clamshell`) logind
+handles the lid with the pinned fallback: suspend on every lid close. To keep that plain suspend
+permanently, mask the unit: `systemctl --user mask gregos-clamshell.service`. The session policy
+needs niri's IPC socket, which is why it is a user service and not a system one. Mode changes and
+failed IPC or sleep calls are logged to the user journal (`journalctl --user -u gregos-clamshell`).
 
 # Fingerprint authentication
 

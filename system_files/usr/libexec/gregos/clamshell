@@ -3,12 +3,13 @@
 #
 # Runs as a systemd user service inside the niri session
 # (system_files/usr/lib/systemd/user/gregos-clamshell.service), started by the
-# shipped niri.service drop-in. The unit wraps it in
-# "systemd-inhibit --what=handle-lid-switch --mode=block", so logind leaves lid
-# events alone while this process runs: this daemon is the session's single lid
-# handler, and everything it cannot handle (the greeter, a TTY, the service
-# stopped by the user) falls back to logind's plain suspend from
-# /etc/systemd/logind.conf.d/10-gregos-lid.conf.
+# shipped niri.service drop-in. The unit is Type=notify around
+# "systemd-inhibit --what=handle-lid-switch --mode=block": the inhibit lock is
+# held before this daemon starts, and the daemon signals READY=1 as its first
+# action, so logind cannot suspend during startup. While it runs, this daemon
+# is the session's single lid handler; everything it cannot handle (the greeter,
+# a TTY, the service stopped by the user) falls back to logind's plain suspend
+# from /etc/systemd/logind.conf.d/10-gregos-lid.conf.
 #
 # Policy, evaluated from lid, AC and external-display state:
 #
@@ -39,12 +40,15 @@
 # Input devices are deliberately not part of any condition: swapping or
 # unplugging a mouse or keyboard must not change the policy.
 #
-# "External display connected" is read from the DRM connectors in sysfs. The
-# internal panel is only switched off after niri reports an active external
-# output, so a connector that claims to be connected but is not being driven
-# cannot leave the session without a display. Disabling/enabling outputs uses
-# niri's IPC. State is polled: a couple of seconds of latency on a lid event is
-# not noticeable next to a suspend or hibernate.
+# "External display connected" combines DRM connectors across all GPUs in sysfs
+# with niri's active external outputs, covering slow eGPU and hybrid-GPU probes
+# on laptops and desktops. The internal panel is only switched off after niri
+# reports an active external output, so a connector that claims to be connected
+# but is not being driven cannot leave the session without a display. Output
+# control uses niri's IPC. Lid-closed AC sleeps wait for displays to settle at
+# startup and after resume, bounded so a broken compositor cannot keep the
+# machine awake. State is polled: a couple of seconds of latency on a lid event
+# is not noticeable next to a suspend or hibernate.
 #
 # Hibernation availability is the system's own answer (logind's CanHibernate),
 # so a missing/too-small swap device, a missing resume path or a kernel
@@ -54,6 +58,7 @@ import glob
 import json
 import os
 import signal
+import socket
 import subprocess
 import time
 from enum import Enum
@@ -72,6 +77,8 @@ POLL_SECONDS = 5
 CLAMSHELL_RECHECK_SECONDS = 10
 STARTUP_GRACE_SECONDS = 10
 CRITICAL_BATTERY_PERCENT = 5
+DISPLAY_SETTLE_SECONDS = 20
+DISPLAY_WAIT_MAX_SECONDS = 60
 
 emergency_triggered = False
 
@@ -84,6 +91,20 @@ class Mode(Enum):
 
 def log(message):
     print(f"gregos-clamshell: {message}", flush=True)
+
+
+def notify_ready():
+    address = os.environ.get("NOTIFY_SOCKET")
+    if not address:
+        return
+    if address.startswith("@"):
+        address = "\0" + address[1:]
+    try:
+        with socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM) as sock:
+            sock.connect(address)
+            sock.sendall(b"READY=1\n")
+    except OSError as error:
+        log(f"could not notify systemd readiness: {error}")
 
 
 def read_text(path):
@@ -252,8 +273,8 @@ def is_internal_output(name):
     return name.startswith(INTERNAL_OUTPUT_PREFIXES)
 
 
-def external_monitor_connected():
-    """True when a DRM connector that is not an internal panel is connected."""
+def external_monitor_connected(outputs=None):
+    """True when an external DRM connector or active niri output is present."""
     for connector_dir in sorted(glob.glob(DRM_CONNECTOR_GLOB)):
         connector = os.path.basename(connector_dir)
         if "-" not in connector:
@@ -265,7 +286,11 @@ def external_monitor_connected():
             continue
         if read_text(os.path.join(connector_dir, "status")) == "connected":
             return True
-    return False
+
+    # niri output state supplements sysfs for slow eGPU/hybrid GPU probes.
+    if outputs is None:
+        outputs = niri_outputs()
+    return bool(outputs and external_outputs_active(outputs))
 
 
 # --- niri IPC ---------------------------------------------------------------
@@ -336,14 +361,19 @@ def internal_output_names(outputs):
     return sorted(name for name in outputs if is_internal_output(name))
 
 
+def output_is_active(output):
+    return isinstance(output, dict) and (
+        output.get("logical") is not None or output.get("current_mode") is not None
+    )
+
+
 def external_outputs_active(outputs):
     return [
         name
         for name, output in outputs.items()
         if not is_internal_output(name)
         and not name.startswith(NON_DISPLAY_CONNECTOR_PREFIXES)
-        and isinstance(output, dict)
-        and output.get("logical") is not None
+        and output_is_active(output)
     ]
 
 
@@ -524,24 +554,75 @@ def run():
     if not lid_present:
         log("no lid switch detected; running the critical-battery watchdog only")
 
-    # The service starts with the session, before niri has finished probing
-    # the DRM connectors. Give a dock a moment to settle so a slow external
-    # display is not misread as "no monitor" (which would suspend a docked
-    # laptop at login instead of entering clamshell mode).
-    time.sleep(STARTUP_GRACE_SECONDS)
+    startup_start = time.monotonic()
+    startup_deadline = startup_start + DISPLAY_WAIT_MAX_SECONDS
+    startup_battery_deadline = startup_start + STARTUP_GRACE_SECONDS
 
     mode = None
     next_recheck = 0.0
+    last_wall = time.time()
+    sleep_wait_deadline = None
+    waiting_for_niri = False
+
     try:
         while True:
+            now = time.monotonic()
+            wall = time.time()
+            resumed = wall - last_wall > max(30, POLL_SECONDS * 6)
+            last_wall = wall
+
             lid_is_closed = lid_closed()
             on_battery_power = on_battery()
             capacity = battery_capacity()
             if handle_critical_battery(on_battery_power, capacity):
+                sleep_wait_deadline = None
+                waiting_for_niri = False
                 time.sleep(POLL_SECONDS)
                 continue
+
             external_display = external_monitor_connected()
             new_mode = desired_mode(lid_is_closed, on_battery_power, external_display)
+
+            if new_mode is not Mode.SLEEP:
+                sleep_wait_deadline = None
+                waiting_for_niri = False
+
+            if new_mode is Mode.SLEEP and mode is not Mode.SLEEP:
+                if waiting_for_niri:
+                    if niri_outputs() is not None:
+                        waiting_for_niri = False
+                        deadline = time.monotonic() + DISPLAY_SETTLE_SECONDS
+                        if mode is None:
+                            deadline = min(deadline, startup_deadline)
+                        sleep_wait_deadline = deadline
+                    elif time.monotonic() >= startup_deadline:
+                        waiting_for_niri = False
+                elif sleep_wait_deadline is None:
+                    now = time.monotonic()
+                    if resumed and mode is Mode.CLAMSHELL:
+                        sleep_wait_deadline = now + DISPLAY_SETTLE_SECONDS
+                        log("resumed without an external display yet; settling before sleep")
+                    elif not on_battery_power:
+                        if mode is None and niri_socket() is None and now < startup_deadline:
+                            waiting_for_niri = True
+                            log("waiting for niri before checking sleep policy")
+                        else:
+                            deadline = now + DISPLAY_SETTLE_SECONDS
+                            if mode is None:
+                                deadline = min(deadline, startup_deadline)
+                            if deadline > now:
+                                sleep_wait_deadline = deadline
+                                log("no external display yet; settling before sleep")
+                    elif mode is None and now < startup_battery_deadline:
+                        sleep_wait_deadline = startup_battery_deadline
+                        log("lid closed on battery at startup; waiting briefly before sleep")
+
+                if waiting_for_niri or (
+                    sleep_wait_deadline is not None and time.monotonic() < sleep_wait_deadline
+                ):
+                    time.sleep(POLL_SECONDS)
+                    continue
+                sleep_wait_deadline = None
 
             if new_mode is not mode:
                 previous = mode.value if mode is not None else "start"
@@ -576,6 +657,7 @@ def run():
 def main():
     signal.signal(signal.SIGTERM, request_stop)
     signal.signal(signal.SIGINT, request_stop)
+    notify_ready()
     try:
         run()
     except SystemExit:

@@ -108,7 +108,7 @@ The `Justfile` is the developer and CI entrypoint:
 | Variant configuration | NVIDIA bases get the NVIDIA shader-cache variable and the niri "Limit Free Buffer Pool On Wayland Compositors" application profile; `nova` installs/validates `nvidia-gpu-firmware` + Mesa NVK/Zink and writes `40-gregos-nova-gsp.toml`; all variants get the shader-cache drop-in. |
 | Desktop deployment | Copies `dotfiles/niri` and `dotfiles/noctalia` into `/etc/niri`, `/usr/share/gregos` and `/etc/skel`; validates both niri configs; asserts session-resume, tap-to-click, hover focus, input, Noctalia bar/dock/idle defaults and the absence of theme colors in the shipped Noctalia include. |
 | Render-device verification | Exercises `niri-display-setup` against a hermetic multi-GPU fixture matrix (most-displays selection, bridged GPU then non-boot-VGA tie-breaks, eGPU-unplug fallback and by-path/`renderD` fallback); asserts `--prepare` preserves connected output-mode blocks idempotently without niri IPC, and validates the generated display include with `niri validate`. |
-| Power policy | Verifies the clamshell daemon, both sleep hooks, logind fallbacks, UPower drop-in, USB wake rule and niri/unit drop-in; compiles the daemon; runs throwaway tests of the sleep-state hook, the lid/battery parsing and the USB wake hook's device/hub selection. |
+| Power policy | Verifies the clamshell daemon, both sleep hooks, logind fallbacks, UPower drop-in, USB wake rule and niri/unit drop-in; compiles the daemon; runs hermetic throwaway tests of the sleep-state hook, lid/battery parsing, the daemon's `READY=1` readiness notification, external-display detection across DRM connectors and niri outputs, the startup/resume defer helper and the USB wake hook's device/hub selection. |
 | Trash cleanup | Validates the helper/unit, Python compile check, throwaway behavior test, and global user timer enablement in build.sh. |
 | GnuPG | Copies the keyboxd-disabled `common.conf` into the image and `/etc/skel`; asserts that the shipped file never enables keyboxd. |
 | Fingerprint | Installs `fprintd` + `fprintd-pam`, enables authselect's `with-fingerprint` feature (so `system-auth`, used by sudo/polkit, gets `pam_fprintd`), and generates password-only `/etc/pam.d/greetd` and `/etc/pam.d/login` overrides from the packaged stacks with `system-auth` replaced by `password-auth`. Asserts the module, enrollment tool, D-Bus activation, and that the login services stay fingerprint-free. |
@@ -156,7 +156,7 @@ After authentication, `niri.service` starts the user session:
 
 ```
 niri.service (user)
-├─ 10-gregos-clamshell.conf → gregos-clamshell.service (systemd-inhibit handle-lid-switch)
+├─ 10-gregos-clamshell.conf → gregos-clamshell.service (Wanted/After; early global enable under XDG_CURRENT_DESKTOP=niri, Type=notify + systemd-inhibit handle-lid-switch)
 ├─ 10-gregos-display.conf → niri-display-setup --prepare (pre-start render-device choice)
 ├─ /usr/libexec/gregos/niri-display-setup (watcher) → ~/.config/niri/gregos-display.kdl
 ├─ xdg-desktop-portal + xdg-desktop-portal-gtk
@@ -179,7 +179,11 @@ niri.service (user)
 
 ### 4.3 Laptop lid, clamshell, sleep states and critical battery
 
-`gregos-clamshell.service` is a per-user service started by the `niri.service` drop-in (not by a niri `spawn-at-startup` line, so it also runs for users with an older, user-modified config). It wraps the Python daemon in `systemd-inhibit --what=handle-lid-switch --mode=block`, making the daemon the session's only lid handler. The daemon polls sysfs/UPower and niri's IPC:
+`gregos-clamshell.service` is a per-user unit enabled globally on `default.target` with `ConditionEnvironment=XDG_CURRENT_DESKTOP=niri`, and still `Wanted=`/`After=` the `niri.service` drop-in (not a niri `spawn-at-startup` line, so it also runs for users with an older, user-modified config). `systemd-inhibit --what=handle-lid-switch --mode=block` acquires the logind inhibitor before spawning the Python daemon, making it the session's only lid handler. The unit is `Type=notify` and the daemon sends `READY=1` as soon as the inhibitor is held, so niri's `After=` waits for real protection rather than a fixed startup delay. That closes the boot race in which logind's lid holdoff expired right after login and suspended before the unit had acquired the inhibitor.
+
+`10-gregos-lid.conf` also sets `HoldoffTimeoutSec=60s`, protecting slow boot/login and GPU probing on startup as well as resume; outside niri, logind's fallback remains suspend on lid close after that holdoff.
+
+External displays are detected from DRM connectors on all GPUs (iGPU, hybrid/laptop dGPU, eGPU/OCuLink and desktop hybrid connectors) and supplemented with niri's active external outputs (a logical or current mode). Startup and resume use a settle policy instead of a fixed sleep: lid-closed-on-battery keeps a 10 s startup grace, lid-closed-on-AC without a display waits for niri outputs and then a 20 s display settle window (capped at 60 s from startup), and a lid-closed resume after suspend/hibernate allows 20 s if clamshell had been active. External display presence skips the wait; the critical-battery watchdog is evaluated during startup. The daemon polls sysfs/UPower and niri's IPC:
 
 | State | Action |
 |---|---|
@@ -274,14 +278,14 @@ A per-user daily systemd timer `gregos-trash-cleanup.timer` runs as the logged-i
 | `system_files/usr/lib/systemd/system/gregos-noctalia-greeter-setup.service` | Grants the greeter device groups and initialises Noctalia Greeter state; pulled in by the greetd drop-in. |
 | `system_files/usr/lib/systemd/system/greetd.service.d/gregos-noctalia-greeter.conf` | Makes greetd wait for `gregos-noctalia-greeter-setup.service` before starting the greeter. |
 | `system_files/usr/lib/systemd/system/var-lib-snapd-snap.mount`, `var-snap.mount` | Self-bind mounts with shared propagation for snapd refreshes and parallel classic snaps. |
-| `system_files/usr/lib/systemd/user/gregos-clamshell.service` | Per-user lid/clamshell/critical-battery daemon under a logind lid inhibitor. |
-| `system_files/usr/lib/systemd/user/niri.service.d/10-gregos-clamshell.conf` | Starts the clamshell service with every niri session, including stale user configs. |
+| `system_files/usr/lib/systemd/user/gregos-clamshell.service` | Globally enabled `default.target` unit (`XDG_CURRENT_DESKTOP=niri` condition), `Type=notify` with `READY=1` only after the `systemd-inhibit handle-lid-switch` inhibitor is held; lid/clamshell/critical-battery daemon. |
+| `system_files/usr/lib/systemd/user/niri.service.d/10-gregos-clamshell.conf` | Keeps the early clamshell unit `Wanted=`/`After=` for every niri session, including stale user configs. |
 | `system_files/usr/lib/systemd/user/niri.service.d/10-gregos-display.conf` | Failure-tolerant `ExecStartPre=-/usr/libexec/gregos/niri-display-setup --prepare`, choosing the render device before niri reads its config. |
 | `system_files/usr/lib/systemd/system-sleep/50-gregos-sleep-state` | Chooses `s2idle`/`deep` from AC/battery state before every suspend. |
 | `system_files/usr/lib/systemd/system-sleep/55-gregos-usb-wake` | Re-arms USB keyboard/mouse and hub wakeup before every suspend. |
 | `system_files/usr/libexec/gregos/nix-store` | Store initialisation, runtime dirs and legacy Determinate cleanup. |
 | `system_files/usr/libexec/gregos/nix-graphics` | Validates the bundle manifests, removes legacy graphics environment exports, and bind-mounts `/run/opengl-driver{,-32}`. |
-| `system_files/usr/libexec/gregos/clamshell` | Python state machine for lid, clamshell, sleep and critical-battery policy. |
+| `system_files/usr/libexec/gregos/clamshell` | Python state machine for lid, clamshell, sleep and critical-battery policy: all-GPU DRM plus niri-output display detection and startup/resume settle deferral. |
 | `system_files/usr/libexec/gregos/niri-display-setup` | Selects the global DRM render device, generates the native-resolution niri display include, prepares it pre-start and watches for display/GPU changes. |
 | `system_files/usr/libexec/gregos/niri-config-seed` | Installs missing defaults and migrates untouched old niri configs. |
 | `system_files/usr/libexec/gregos/gnupg-config-seed` | Enforces keyboxd-disabled `common.conf` in existing homes. |
@@ -312,7 +316,7 @@ A per-user daily systemd timer `gregos-trash-cleanup.timer` runs as the logged-i
 | `system_files/usr/lib/udev/rules.d/99-gregos-nix-compute.rules` | `uaccess` ACLs for DRM, KFD and NVIDIA devices. |
 | `system_files/usr/lib/udev/rules.d/99-gregos-usb-wake.rules` | Arms USB hubs (class 09) as wake sources so docked input can resume a suspended laptop. |
 | `system_files/etc/nix/nix.custom.conf` | Trusted users, auto-optimise-store and the nix-community cache. |
-| `system_files/etc/systemd/logind.conf.d/10-gregos-lid.conf` | Fallback lid behavior outside the niri session. |
+| `system_files/etc/systemd/logind.conf.d/10-gregos-lid.conf` | Suspend fallback outside niri plus `HoldoffTimeoutSec=60s` to cover boot/login and GPU probing. |
 | `system_files/etc/systemd/logind.conf.d/10-gregos-power-button.conf` | Ignore short power presses, power off on long press. |
 | `system_files/etc/UPower/UPower.conf.d/10-gregos-critical-battery.conf` | 6% warning / 3% clean poweroff fallback. |
 | `system_files/etc/flatpak/overrides/global` | XKB compose variables inside every Flatpak. |
@@ -335,7 +339,7 @@ A per-user daily systemd timer `gregos-trash-cleanup.timer` runs as the logged-i
 
 ### 5.5 Runtime helper responsibilities and functions
 
-- `clamshell` exposes `lid_closed()`, `parse_lid_state()`, `has_lid_switch()`, `on_battery()`, `battery_capacity()`, `external_monitor_connected()`, `niri_outputs()`, `disable_internal_outputs()`, `enable_internal_outputs()`, `desired_mode()`, `sleep_now()`, `emergency_shutdown()`, `handle_critical_battery()` and the `run()` loop. It is deliberately testable with redirected sysfs globs; `build.sh` compiles it and runs the sleep-state and lid/battery harnesses, plus the USB wake hook's fake-sysfs test.
+- `clamshell` exposes `lid_closed()`, `parse_lid_state()`, `has_lid_switch()`, `on_battery()`, `battery_capacity()`, `external_monitor_connected()`, `niri_outputs()`, `disable_internal_outputs()`, `enable_internal_outputs()`, `desired_mode()`, `sleep_now()`, `emergency_shutdown()`, `handle_critical_battery()` and the `run()` loop. It notifies systemd `READY=1` only after acquiring the inhibit lock, combines DRM connectors across GPUs with niri's active external outputs, and defers sleep with the startup/resume settle policy. It is deliberately testable with redirected sysfs globs; `build.sh` compiles it and runs hermetic sleep-state, lid/battery, readiness, external-detection and deferral harnesses, plus the USB wake hook's fake-sysfs test.
 - `nix-graphics` exposes `cleanup_legacy_environment()` and `mount_bundle()`, validates every entry in `libs.list`, unmounts a previous run and makes the bind mounts read-only.
 - `nix-store` removes only `/usr/local/bin` links that point into `/nix`, drops the legacy Determinate default profile when it is the seeded one, creates the runtime directories and calls `nix-store --init`.
 - `niri-config-seed` treats `/home/*` with UID ≥ 1000 as real users, preserves user-edited files, and only replaces the old full config when both it and its Noctalia include match the shipped versions.

@@ -2041,12 +2041,20 @@ echo "Multi-GPU render device detection verified"
 ##       niri IPC, which needs the session socket. The unit wraps the daemon in
 ##       "systemd-inhibit --what=handle-lid-switch --mode=block" so logind
 ##       leaves lid events to the daemon instead of suspending in parallel.
+##       Type=notify with NotifyAccess=all makes systemd wait for READY=1, sent
+##       only after the inhibitor is acquired, so an early lid close during niri
+##       startup cannot suspend before the daemon owns the switch. The niri
+##       environment condition (XDG_CURRENT_DESKTOP=niri) keeps it out of other
+##       desktops; WantedBy=default.target and the global enable start it at the
+##       first niri login.
 ##
 ##   /usr/lib/systemd/user/niri.service.d/10-gregos-clamshell.conf
 ##       Starts the unit with the compositor, for every user. A drop-in is used
 ##       instead of a spawn-at-startup line so the service also reaches homes
 ##       whose niri config is a stale, user-modified copy of an older full
-##       config (the config seeder leaves those untouched).
+##       config (the config seeder leaves those untouched). It complements the
+##       build-time global enable, so the guarded unit is already active at the
+##       first niri login.
 ##
 ##   /etc/systemd/logind.conf.d/10-gregos-lid.conf
 ##       The fallback outside the niri session (greeter, TTY, non-niri session,
@@ -2054,6 +2062,8 @@ echo "Multi-GPU render device detection verified"
 ##       per-context keys are pinned because logind otherwise ignores
 ##       HandleLidSwitchExternalPower and defaults HandleLidSwitchDocked to
 ##       ignore, which would leave a docked laptop awake on battery.
+##       HoldoffTimeoutSec=60s gives an external eGPU or hybrid display time to
+##       appear and settle before the fallback lid-close suspend can fire.
 ##
 ##   /etc/UPower/UPower.conf.d/10-gregos-critical-battery.conf
 ##       The last-resort critical-battery guard. The normal 5% path runs in
@@ -2068,7 +2078,10 @@ echo "Multi-GPU render device detection verified"
 ##       a disabled hub drops their remote-wakeup request; the hook above
 ##       re-asserts both sides immediately before every suspend.
 ##
-## Losing any piece silently reverts lid handling to logind's plain suspend
+## Losing the early global enable, the niri environment condition, notify
+## readiness or the logind holdoff reopens the startup race where a lid close
+## before an eGPU or hybrid display settles suspends the laptop anyway.
+## Losing any piece also silently reverts lid handling to logind's plain suspend
 ## (or worse, logind's ignore when docked), leaves every suspend on the kernel
 ## default state, removes wakeup through a dock, or removes the emergency
 ## shutdown, so verify the whole chain here, plus syntax checks of the Python
@@ -2137,8 +2150,13 @@ done
 
 for clamshell_unit_setting in \
     'ExecStart=systemd-inhibit --what=handle-lid-switch' \
+    '--mode=block' \
+    'Type=notify' \
+    'NotifyAccess=all' \
+    'ConditionEnvironment=XDG_CURRENT_DESKTOP=niri' \
     'PartOf=niri.service' \
-    'Restart=on-failure'; do
+    'Restart=on-failure' \
+    'WantedBy=default.target'; do
     if ! grep -qF "${clamshell_unit_setting}" /usr/lib/systemd/user/gregos-clamshell.service; then
         echo "'${clamshell_unit_setting}' is missing from gregos-clamshell.service" >&2
         exit 1
@@ -2149,6 +2167,7 @@ for lid_setting in \
     'HandleLidSwitch=suspend' \
     'HandleLidSwitchExternalPower=suspend' \
     'HandleLidSwitchDocked=suspend' \
+    'HoldoffTimeoutSec=60s' \
     'LidSwitchIgnoreInhibited=yes'; do
     if ! grep -qxF "${lid_setting}" /etc/systemd/logind.conf.d/10-gregos-lid.conf; then
         echo "'${lid_setting}' is missing from the lid logind drop-in" >&2
@@ -2292,6 +2311,8 @@ printf 'state:      closed\n' > "${sleep_state_test}/lid/LID/state"
 if ! PYTHONDONTWRITEBYTECODE=1 python3 - /usr/libexec/gregos/clamshell "${sleep_state_test}/lid" <<'PY'
 import importlib.machinery
 import importlib.util
+import os
+import socket
 import sys
 from pathlib import Path
 
@@ -2323,6 +2344,146 @@ for name, capacity, scope in (
 module.POWER_SUPPLY_GLOB = str(supplies / "*")
 if module.battery_capacity() != 37:
     raise SystemExit("the battery capacity ignored a system battery without a scope file")
+
+# External-display detection must see connectors on every GPU and trust an
+# active niri output when sysfs still says disconnected during a slow eGPU
+# probe.
+drm = Path(sys.argv[2]) / "drm"
+egpu_connector = drm / "card0-HDMI-A-1"
+egpu_connector.mkdir(parents=True, exist_ok=True)
+(egpu_connector / "status").write_text("disconnected\n")
+module.DRM_CONNECTOR_GLOB = str(drm / "card*-*")
+module.niri_outputs = lambda: {
+    "HDMI-A-1": {"logical": None, "current_mode": "3840x2160"}
+}
+if module.external_monitor_connected() is not True:
+    raise SystemExit("an active niri external output was not detected")
+if module.external_outputs_active({"HDMI-A-1": {"logical": None, "current_mode": None}}):
+    raise SystemExit("an inactive niri output was treated as active")
+module.niri_outputs = lambda: {}
+if module.external_monitor_connected() is not False:
+    raise SystemExit("an inactive external connector was treated as connected")
+(egpu_connector / "status").write_text("connected\n")
+if module.external_monitor_connected() is not True:
+    raise SystemExit("a connected eGPU DRM connector was not detected")
+
+if module.desired_mode(True, False, False) is not module.Mode.SLEEP:
+    raise SystemExit("lid closed on AC without a display must sleep")
+if module.desired_mode(True, False, True) is not module.Mode.CLAMSHELL:
+    raise SystemExit("lid closed on AC with a display must use clamshell")
+if module.desired_mode(True, True, True) is not module.Mode.SLEEP:
+    raise SystemExit("lid closed on battery must sleep")
+
+# The daemon must notify systemd only after startup reaches the daemon (the
+# enclosing systemd-inhibit has already acquired the lid lock by then).
+notify_path = Path(sys.argv[2]) / "notify.sock"
+if notify_path.exists():
+    notify_path.unlink()
+server = socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM)
+server.bind(str(notify_path))
+server.settimeout(2)
+os.environ["NOTIFY_SOCKET"] = str(notify_path)
+module.notify_ready()
+if server.recv(64) != b"READY=1\n":
+    raise SystemExit("clamshell did not send READY=1 to systemd")
+server.close()
+os.environ.pop("NOTIFY_SOCKET", None)
+
+# Simulate the startup sleep decision with a virtual clock. This proves a
+# slow eGPU/OCuLink display is waited for, a critical battery is handled
+# before any settle delay, and a less-than-10s battery startup grace is kept.
+class FakeTime:
+    def __init__(self):
+        self.now = 0.0
+
+    def monotonic(self):
+        return self.now
+
+    def time(self):
+        return 1_700_000_000.0 + self.now
+
+    def sleep(self, seconds):
+        self.now += seconds
+        if self.now > 300:
+            raise SystemExit("clamshell policy simulation ran away")
+
+
+def simulate_startup(*, on_battery, niri_socket_at=0.0, external_at=None, capacity=80):
+    clock = FakeTime()
+    original_time = module.time
+    saved = {
+        name: getattr(module, name)
+        for name in (
+            "has_lid_switch",
+            "lid_closed",
+            "on_battery",
+            "battery_capacity",
+            "niri_socket",
+            "niri_outputs",
+            "external_monitor_connected",
+            "disable_internal_outputs",
+            "enable_internal_outputs",
+            "sleep_now",
+            "emergency_shutdown",
+            "log",
+        )
+    }
+    events = []
+    class Done(Exception):
+        pass
+    module.time = clock
+    module.emergency_triggered = False
+    module.has_lid_switch = lambda: True
+    module.lid_closed = lambda: True
+    module.on_battery = lambda: on_battery
+    module.battery_capacity = lambda: capacity
+    module.niri_socket = lambda: "/run/fake-niri.sock" if clock.now >= niri_socket_at else None
+    module.niri_outputs = lambda: {} if clock.now >= niri_socket_at else None
+    module.external_monitor_connected = (
+        lambda outputs=None: external_at is not None and clock.now >= external_at
+    )
+    def enter_clamshell():
+        events.append(("clamshell", clock.now))
+        raise Done
+    module.disable_internal_outputs = enter_clamshell
+    module.enable_internal_outputs = lambda: None
+    def emergency_shutdown(value):
+        events.append(("shutdown", clock.now))
+        raise Done
+    module.emergency_shutdown = emergency_shutdown
+    def sleep_now(battery):
+        events.append(("sleep", clock.now))
+        raise Done
+    module.sleep_now = sleep_now
+    module.log = lambda message: None
+    try:
+        module.run()
+    except Done:
+        pass
+    finally:
+        module.time = original_time
+        for name, value in saved.items():
+            setattr(module, name, value)
+    return events
+
+events = simulate_startup(on_battery=False)
+if events != [("sleep", 20.0)]:
+    raise SystemExit(f"AC lid-close without a display did not settle for 20s: {events}")
+events = simulate_startup(on_battery=False, niri_socket_at=15.0)
+if events != [("sleep", 35.0)]:
+    raise SystemExit(f"AC startup did not wait for niri before settling: {events}")
+events = simulate_startup(on_battery=False, external_at=15.0)
+if events != [("clamshell", 15.0)]:
+    raise SystemExit(f"slow eGPU display did not turn into clamshell: {events}")
+events = simulate_startup(on_battery=False, external_at=0.0)
+if events != [("clamshell", 0.0)]:
+    raise SystemExit(f"connected external display was not immediate clamshell: {events}")
+events = simulate_startup(on_battery=True)
+if events != [("sleep", 10.0)]:
+    raise SystemExit(f"battery startup did not keep its 10s grace: {events}")
+events = simulate_startup(on_battery=True, capacity=5)
+if events != [("shutdown", 0.0)]:
+    raise SystemExit(f"critical battery was delayed at startup: {events}")
 PY
 then
     echo "the clamshell daemon misreads the ACPI lid or battery state" >&2
@@ -2735,6 +2896,14 @@ fi
 systemctl --global enable gregos-trash-cleanup.timer
 if ! systemctl --global is-enabled gregos-trash-cleanup.timer >/dev/null 2>&1; then
     echo "gregos-trash-cleanup.timer is not enabled globally after enablement" >&2
+    exit 1
+fi
+
+# Enable the lid policy early: niri logins must reach its inhibitor before an
+# early lid close can trigger logind's fallback suspend.
+systemctl --global enable gregos-clamshell.service
+if ! systemctl --global is-enabled gregos-clamshell.service >/dev/null 2>&1; then
+    echo "gregos-clamshell.service is not enabled globally after enablement" >&2
     exit 1
 fi
 
