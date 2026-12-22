@@ -2157,7 +2157,7 @@ for clamshell_unit_setting in \
     'PartOf=niri.service' \
     'Restart=on-failure' \
     'WantedBy=default.target'; do
-    if ! grep -qF "${clamshell_unit_setting}" /usr/lib/systemd/user/gregos-clamshell.service; then
+    if ! grep -qF -- "${clamshell_unit_setting}" /usr/lib/systemd/user/gregos-clamshell.service; then
         echo "'${clamshell_unit_setting}' is missing from gregos-clamshell.service" >&2
         exit 1
     fi
