@@ -1551,14 +1551,81 @@ if ! grep -qF 'spawn-at-startup "niri-resume" "restore"' /etc/niri/config.kdl; t
     exit 1
 fi
 
-if ! grep -qF 'spawn-at-startup "noctalia"' /etc/niri/config.kdl; then
+if ! grep -qF 'spawn-at-startup "/usr/libexec/gregos/niri-session-scope" "noctalia"' /etc/niri/config.kdl; then
     echo "noctalia is missing from the shipped niri config" >&2
     exit 1
 fi
 
+# The session shell and the other session components must start through
+# niri-session-scope so they run in session.slice (no oomd kill). Leaving one
+# bare in spawn-at-startup would put it back in app.slice under oomd's memory
+# pressure kill.
+for session_scope_entry in \
+    '"/usr/libexec/xdg-desktop-portal"' \
+    '"/usr/libexec/xdg-desktop-portal-gtk"' \
+    '"/usr/libexec/gregos/niri-display-setup"' \
+    '"noctalia"'; do
+    if ! grep -qF "spawn-at-startup \"/usr/libexec/gregos/niri-session-scope\" ${session_scope_entry}" /etc/niri/config.kdl; then
+        echo "session component ${session_scope_entry} is not started through niri-session-scope in the shipped niri config" >&2
+        exit 1
+    fi
+done
+
 if [[ "$(grep -n 'spawn-at-startup "niri-resume" "restore"' /etc/niri/config.kdl | head -1 | cut -d: -f1)" \
-      -le "$(grep -n 'spawn-at-startup "noctalia"' /etc/niri/config.kdl | head -1 | cut -d: -f1)" ]]; then
+      -le "$(grep -n 'spawn-at-startup "/usr/libexec/gregos/niri-session-scope" "noctalia"' /etc/niri/config.kdl | head -1 | cut -d: -f1)" ]]; then
     echo "niri-resume restore must be spawned after noctalia in the shipped niri config" >&2
+    exit 1
+fi
+
+# Session OOM protection. systemd-oomd's Fedora defaults arm
+# ManagedOOMMemoryPressure=kill on every user slice; session.slice must stay
+# out of that set, and niri-session-scope must keep placing the session
+# components inside session.slice. Losing either puts the compositor, the shell
+# or a portal back in oomd's kill list.
+oomd_slice_dropin=/usr/lib/systemd/user/session.slice.d/50-gregos-oomd.conf
+if [[ ! -e "${oomd_slice_dropin}" ]]; then
+    echo "session.slice oomd drop-in is missing: ${oomd_slice_dropin}" >&2
+    exit 1
+fi
+if ! grep -qxF 'ManagedOOMMemoryPressure=auto' "${oomd_slice_dropin}"; then
+    echo "'ManagedOOMMemoryPressure=auto' is missing from ${oomd_slice_dropin}" >&2
+    exit 1
+fi
+
+session_scope_helper=/usr/libexec/gregos/niri-session-scope
+if [[ ! -x "${session_scope_helper}" ]]; then
+    echo "niri-session-scope helper is missing or not executable: ${session_scope_helper}" >&2
+    exit 1
+fi
+if ! bash -n "${session_scope_helper}"; then
+    echo "niri-session-scope helper has a shell syntax error" >&2
+    exit 1
+fi
+for session_scope_setting in \
+    'systemd-run --user --scope' \
+    '--property=Slice=session.slice' \
+    '--property=ManagedOOMPreference=avoid' \
+    '--property=OOMPolicy=continue'; do
+    if ! grep -qF -- "${session_scope_setting}" "${session_scope_helper}"; then
+        echo "'${session_scope_setting}' is missing from niri-session-scope" >&2
+        exit 1
+    fi
+done
+
+# The base image ships the Fedora oomd drop-ins this override relies on. If a
+# base update ever stops arming the user slices, this assertion fails so the
+# session protection is reviewed together with the oomd defaults.
+for oomd_base_file in \
+    /usr/lib/systemd/user/slice.d/10-oomd-per-slice-defaults.conf \
+    /usr/lib/systemd/user/session.slice.d/50-gregos-oomd.conf; do
+    if [[ ! -e "${oomd_base_file}" ]]; then
+        echo "oomd configuration file is missing: ${oomd_base_file}" >&2
+        exit 1
+    fi
+done
+if ! grep -qxF 'ManagedOOMMemoryPressure=kill' \
+    /usr/lib/systemd/user/slice.d/10-oomd-per-slice-defaults.conf; then
+    echo "the Fedora oomd per-slice defaults no longer arm the user slices" >&2
     exit 1
 fi
 

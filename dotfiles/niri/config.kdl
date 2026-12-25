@@ -185,10 +185,15 @@ hotkey-overlay {
   skip-at-startup
 }
 
-spawn-at-startup "/usr/libexec/xdg-desktop-portal"
-spawn-at-startup "/usr/libexec/xdg-desktop-portal-gtk"
-spawn-at-startup "/usr/libexec/gregos/niri-display-setup"
-spawn-at-startup "noctalia"
+// Session components run through niri-session-scope so they land in
+// session.slice instead of the app.slice niri gives every spawn. systemd-oomd
+// does not kill from session.slice, so the shell, the portals and the display
+// watcher are not reclaimed as if they were runaway applications. Session resume
+// is deliberately left bare: the apps it relaunches belong in app.slice.
+spawn-at-startup "/usr/libexec/gregos/niri-session-scope" "/usr/libexec/xdg-desktop-portal"
+spawn-at-startup "/usr/libexec/gregos/niri-session-scope" "/usr/libexec/xdg-desktop-portal-gtk"
+spawn-at-startup "/usr/libexec/gregos/niri-session-scope" "/usr/libexec/gregos/niri-display-setup"
+spawn-at-startup "/usr/libexec/gregos/niri-session-scope" "noctalia"
 
 // Session resume: replays the apps that were open when the previous session
 // ended. The session-ending actions themselves run the tool first - Noctalia's

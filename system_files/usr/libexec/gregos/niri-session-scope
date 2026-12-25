@@ -1,0 +1,30 @@
+#!/bin/bash
+# gregOS: run a niri startup component in its own scope inside session.slice.
+#
+# niri starts every spawn-at-startup command in a transient
+# niri-spawn-<pid>.scope under app.slice. Fedora's systemd-oomd defaults arm
+# memory-pressure kills on every user slice, so the session shell (Noctalia),
+# the portals and the display watcher would sit next to user applications in
+# app.slice and could be reclaimed like a runaway process. systemd.special(7)
+# defines session.slice for the session's essential services, which gregOS
+# keeps unmonitored (session.slice.d/50-gregos-oomd.conf). The scope also asks
+# oomd to avoid it should the slice ever be monitored again, and
+# OOMPolicy=continue stops a kernel OOM kill of one child from tearing down
+# the whole scope with it.
+#
+# Usage: niri-session-scope <command> [arguments...]
+
+set -euo pipefail
+
+if [[ $# -lt 1 ]]; then
+    echo "usage: $0 <command> [arguments...]" >&2
+    exit 2
+fi
+
+scope="gregos-session-$(basename -- "$1")"
+exec systemd-run --user --scope --quiet \
+    --unit="${scope}" \
+    --property=Slice=session.slice \
+    --property=ManagedOOMPreference=avoid \
+    --property=OOMPolicy=continue \
+    -- "$@"

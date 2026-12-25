@@ -174,7 +174,15 @@ match the shipped files, leaving user edits untouched.
 - The Noctalia settings window opens floating at a proportion of the screen it appears on (1080x920 on a
   2560x1440 display), so it is correctly sized at any resolution and on any display of a multi-monitor setup.
   To change its size, add a `window-rule` below the `include` line in your `config.kdl`.
-- Noctalia starts automatically with the session (`spawn-at-startup "noctalia"`).
+- Noctalia, the portals and the display watcher start with the session through `niri-session-scope`.
+- **Session components are protected from systemd-oomd.** Bazzite ships the Fedora `systemd-oomd`
+  defaults, which arm a memory-pressure kill on every user slice. gregOS keeps `session.slice` out
+  of `systemd-oomd` (`ManagedOOMMemoryPressure=auto`), so the compositor, the shell, D-Bus, PipeWire,
+  the portals and the display watcher are not reclaimed, while `app.slice` and `background.slice`
+  stay monitored so a runaway application is still killed. Noctalia and the other session-start
+  commands run through `/usr/libexec/gregos/niri-session-scope`, which starts them in a transient
+  `session.slice` scope with `ManagedOOMPreference=avoid` and `OOMPolicy=continue` instead of the
+  `app.slice` scope niri gives every spawn.
 - **Session resume** ([`niri-resume`](https://github.com/psygreg/niri-resume), see the built-in list above):
   `niri-resume restore` is the last `spawn-at-startup` entry, so the apps that were open at the end of the
   previous session are relaunched and re-placed after the shell, portals and display setup are already

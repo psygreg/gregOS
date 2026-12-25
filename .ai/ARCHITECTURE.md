@@ -106,7 +106,7 @@ The `Justfile` is the developer and CI entrypoint:
 | System files | `cp -avf /ctx/system_files/. /` after the desktop/removal RPM transactions, so image-owned units, drop-ins, kargs, tmpfiles, environment and configs win over package defaults. |
 | Integration assertions | Verifies the keyring chain and greetd PAM hooks, the XKB environment drop-ins, the bootc karg files and their rpm-ostree reconciler, the thumbnailers, the desktop package set, and every removed stack. |
 | Variant configuration | NVIDIA bases get the NVIDIA shader-cache variable and the niri "Limit Free Buffer Pool On Wayland Compositors" application profile; `nova` installs/validates `nvidia-gpu-firmware` + Mesa NVK/Zink and writes `40-gregos-nova-gsp.toml`; all variants get the shader-cache drop-in. |
-| Desktop deployment | Copies `dotfiles/niri` and `dotfiles/noctalia` into `/etc/niri`, `/usr/share/gregos` and `/etc/skel`; validates both niri configs; asserts session-resume, tap-to-click, hover focus, input, Noctalia bar/dock/idle defaults and the absence of theme colors in the shipped Noctalia include. |
+| Desktop deployment | Copies `dotfiles/niri` and `dotfiles/noctalia` into `/etc/niri`, `/usr/share/gregos` and `/etc/skel`; validates both niri configs; asserts session-resume, tap-to-click, hover focus, input, Noctalia bar/dock/idle defaults, the absence of theme colors in the shipped Noctalia include, and the session OOM protection (`niri-session-scope` on the session components, the `session.slice` oomd drop-in and the Fedora per-slice defaults it overrides). |
 | Render-device verification | Exercises `niri-display-setup` against a hermetic multi-GPU fixture matrix (most-displays selection, bridged GPU then non-boot-VGA tie-breaks, eGPU-unplug fallback and by-path/`renderD` fallback); asserts `--prepare` preserves connected output-mode blocks idempotently without niri IPC, and validates the generated display include with `niri validate`. |
 | Power policy | Verifies the clamshell daemon, both sleep hooks, logind fallbacks, UPower drop-in, USB wake rule and niri/unit drop-in; compiles the daemon; runs hermetic throwaway tests of the sleep-state hook, lid/battery parsing, the daemon's `READY=1` readiness notification, external-display detection across DRM connectors and niri outputs, the startup/resume defer helper and the USB wake hook's device/hub selection. |
 | Trash cleanup | Validates the helper/unit, Python compile check, throwaway behavior test, and global user timer enablement in build.sh. |
@@ -158,11 +158,11 @@ After authentication, `niri.service` starts the user session:
 niri.service (user)
 ├─ 10-gregos-clamshell.conf → gregos-clamshell.service (Wanted/After; early global enable under XDG_CURRENT_DESKTOP=niri, Type=notify + systemd-inhibit handle-lid-switch)
 ├─ 10-gregos-display.conf → niri-display-setup --prepare (pre-start render-device choice)
-├─ /usr/libexec/gregos/niri-display-setup (watcher) → ~/.config/niri/gregos-display.kdl
-├─ xdg-desktop-portal + xdg-desktop-portal-gtk
-├─ noctalia
-└─ niri-resume restore
+├─ niri-session-scope → transient session.slice scope: xdg-desktop-portal + xdg-desktop-portal-gtk + niri-display-setup (watcher) + noctalia
+└─ niri-resume restore (app.slice, so restored apps stay oomd-killable)
 ```
+
+`niri-session-scope` wraps the session-start commands `dotfiles/niri/config.kdl` lists in `spawn-at-startup`. niri gives every spawn a transient `niri-spawn-<pid>.scope` under `app.slice`; the wrapper instead creates a `gregos-session-<command>.scope` inside `session.slice` with `ManagedOOMPreference=avoid` and `OOMPolicy=continue`, so systemd-oomd (which is kept out of `session.slice` by `50-gregos-oomd.conf`) never reclaims the shell, the portals or the display watcher as if they were applications. `niri-resume restore` is deliberately left unwrapped: the apps it relaunches belong in `app.slice`.
 
 `10-gregos-display.conf` runs `/usr/libexec/gregos/niri-display-setup --prepare` as a failure-tolerant (`-`-prefixed) `ExecStartPre`: the render-device choice is written before niri reads its config, and a detection failure cannot block the session.
 
@@ -176,6 +176,7 @@ niri.service (user)
 - **Pre-start preparation:** `niri-display-setup --prepare` needs no niri IPC: it picks the render device from connected DRM connectors and preserves existing output-mode blocks while filtering them to connectors still present, so repeated runs are idempotent.
 - **Session resume:** `niri-resume` is fetched as a single binary at build time and installed at `/usr/bin/niri-resume`. The Noctalia logout/reboot/shutdown actions, `Mod+Shift+E`, `Ctrl+Alt+Delete` and `XF86PowerOff` run `save-quit`, `save-reboot` or `save-shutdown` before performing the action. The next login's last `spawn-at-startup` entry runs `restore`, which relaunches the recorded command lines and re-places windows by workspace, size, maximized/fullscreen state and position. `niri-resume clear` skips one restore; `niri-resume list` shows what would be saved.
 - **Theming, shader cache and keybinds:** Qt apps use `qt6ct`, GTK apps use `adw-gtk3-theme` with `nwg-look`, the cursor is Adwaita, and the compositor keeps tap-to-click enabled. The shader-cache drop-in caps Mesa's cache (`MESA_SHADER_CACHE_MAX_SIZE=10G`) or the NVIDIA driver's cache (`__GL_SHADER_DISK_CACHE_SIZE`) through `systemd`'s `DefaultEnvironment`.
+- **OOM protection:** Bazzite ships Fedora's `systemd-oomd-defaults`, whose `/usr/lib/systemd/user/slice.d/10-oomd-per-slice-defaults.conf` arms `ManagedOOMMemoryPressure=kill` at 80% on every user slice. `/usr/lib/systemd/user/session.slice.d/50-gregos-oomd.conf` overrides it for `session.slice` with `ManagedOOMMemoryPressure=auto`: the compositor (`niri.service`), D-Bus, PipeWire, the portals and the other essential session services described by `systemd.special(7)` are not eligible for an oomd kill, while `app.slice`, `background.slice` and `system.slice` keep their kill so runaway applications are still reclaimed. The shell and the other niri startup components run in `session.slice` through `niri-session-scope` (see §4.1).
 
 ### 4.3 Laptop lid, clamshell, sleep states and critical battery
 
@@ -287,6 +288,7 @@ A per-user daily systemd timer `gregos-trash-cleanup.timer` runs as the logged-i
 | `system_files/usr/libexec/gregos/nix-graphics` | Validates the bundle manifests, removes legacy graphics environment exports, and bind-mounts `/run/opengl-driver{,-32}`. |
 | `system_files/usr/libexec/gregos/clamshell` | Python state machine for lid, clamshell, sleep and critical-battery policy: all-GPU DRM plus niri-output display detection and startup/resume settle deferral. |
 | `system_files/usr/libexec/gregos/niri-display-setup` | Selects the global DRM render device, generates the native-resolution niri display include, prepares it pre-start and watches for display/GPU changes. |
+| `system_files/usr/libexec/gregos/niri-session-scope` | Starts a niri `spawn-at-startup` component in a transient `session.slice` scope with `ManagedOOMPreference=avoid` and `OOMPolicy=continue` (keeps the shell/portals out of oomd's `app.slice` kill list). |
 | `system_files/usr/libexec/gregos/niri-config-seed` | Installs missing defaults and migrates untouched old niri configs. |
 | `system_files/usr/libexec/gregos/gnupg-config-seed` | Enforces keyboxd-disabled `common.conf` in existing homes. |
 | `system_files/usr/libexec/gregos/home-manager-setup` | Seeds the per-user Home Manager flake/home.nix with user, HOME, ref and Nix system. |
@@ -309,6 +311,7 @@ A per-user daily systemd timer `gregos-trash-cleanup.timer` runs as the logged-i
 | `system_files/usr/lib/environment.d/10-gregos-im.conf` | `GTK_IM_MODULE=simple` / `QT_IM_MODULE=compose` for systemd/D-Bus-activated apps. |
 | `system_files/usr/lib/environment.d/10-gregos-nix.conf` | Fedora CA bundle and `NIXPKGS_ALLOW_UNFREE` for systemd user services. |
 | `system_files/usr/lib/sysctl.d/99-mtuprobe.conf` | RFC 4821 TCP path-MTU probing. |
+| `system_files/usr/lib/systemd/user/session.slice.d/50-gregos-oomd.conf` | `ManagedOOMMemoryPressure=auto` for `session.slice`: keeps the compositor, shell, D-Bus, PipeWire and portals out of systemd-oomd while `app.slice`/`background.slice` stay killable. |
 | `system_files/usr/lib/sysusers.d/gregos-niri.conf` | Creates the `greeter` account and adds `video`, `input`, `render`. |
 | `system_files/usr/lib/tmpfiles.d/gregos-snapd.conf` | Recreates snapd's `/var` tree every boot. |
 | `system_files/usr/lib/tmpfiles.d/gregos-nix.conf` | Guarantees `/var/home/nix` and `/var/empty`. |
@@ -344,6 +347,7 @@ A per-user daily systemd timer `gregos-trash-cleanup.timer` runs as the logged-i
 - `nix-store` removes only `/usr/local/bin` links that point into `/nix`, drops the legacy Determinate default profile when it is the seeded one, creates the runtime directories and calls `nix-store --init`.
 - `niri-config-seed` treats `/home/*` with UID ≥ 1000 as real users, preserves user-edited files, and only replaces the old full config when both it and its Noctalia include match the shipped versions.
 - `niri-display-setup` exposes `drm_gpus()`, `active_output_names()`, `select_gpu()`, `choose_render_device()`, `current_render_device()`, `output_modes()`, `parse_existing_modes()`, `niri_outputs()`, `native_best_mode()`, `user_declared_outputs()`, `render()`, `display_state()`, `write_include()`, `prepare()`, `watch()` and `main()`. The sysfs helpers enumerate GPUs and match outputs to connectors; `render()`/`write_include()` fold the chosen render device into the include and the watcher's change state; `prepare()` repeats the choice pre-start from connected connectors, preserving existing output-mode blocks without niri IPC. It skips outputs the user declared in any other `*.kdl` file, rewrites its generated include only when the content changes, and keeps polling for output hotplug after the initial render.
+- `niri-session-scope` takes a command and its arguments, derives the transient scope name from the command's basename (`gregos-session-<command>.scope`) and `exec`s `systemd-run --user --scope` with `Slice=session.slice`, `ManagedOOMPreference=avoid` and `OOMPolicy=continue`.
 - `noctalia-greeter-render` honours `GREGOS_GREETER_RENDERER`, `GREGOS_GREETER_RENDERER_FB`, `GREGOS_GREETER_MAX_ATTEMPTS`, `GREGOS_GREETER_GRACE_SECS` and `NOCTALIA_GREETER_SESSION_BIN`.
 - `home-manager-setup` maps `uname -m` to a Nix system string and accepts `GREGOS_NIX_SYSTEM` as an override; it never rewrites an existing `flake.nix`/`home.nix`.
 - `zswap-setup` exposes `set_param()` and writes only parameters that `/proc/cmdline` does not already set.
@@ -378,3 +382,4 @@ A per-user daily systemd timer `gregos-trash-cleanup.timer` runs as the logged-i
 8. **Security-sensitive integrations are explicit.** The PAM-owned keyring, the password-only login PAM services, the render-wrapper greeter, the SELinux-safe Nix socket handling and the snap mount layout are intentional; do not simplify them back to the upstream defaults without verifying the original failure mode.
 9. **Fingerprint stays out of the initial login.** Authselect's `with-fingerprint` is enabled for `system-auth` (sudo/polkit), but greetd and `login` use generated `password-auth` stacks. This preserves keyring unlock and keeps password entry from waiting on `pam_fprintd`; Noctalia's lock screen drives fprintd directly.
 10. **Image kernel arguments reach rpm-ostree-updated systems.** bootc only reconciles `kargs.d` on deployments it creates; `gregos-kargs-apply.timer` stages missing arguments for systems updated with `rpm-ostree upgrade`. Do not remove the timer or helper without replacing that day-2 path.
+11. **systemd-oomd never kills the session.** `session.slice` stays unmonitored (`ManagedOOMMemoryPressure=auto`), and the niri startup components that belong to the session run in `session.slice` scopes (`niri-session-scope`); `app.slice`/`background.slice` keep Fedora's kill so runaway apps are still reclaimed. Never put a session component back into a bare `spawn-at-startup` line without adding it to `niri-session-scope`.
